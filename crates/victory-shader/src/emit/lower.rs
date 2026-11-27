@@ -25,6 +25,10 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// The meetings of a console wave's two host waves each other alone, a child module likewise.
+#[path = "meet.rs"]
+mod meet;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -330,6 +334,25 @@ struct Lower<'a> {
     fence_only: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
+    /// With [`with_pair_meetings`]: the first LDS dword of the console waves' meeting counters
+    /// and how many console waves the group has ([`Lower::pair_meet`]). After the counters,
+    /// a second pair of exchange dwords for each console wave ([`Lower::exchange_halves`]).
+    meet_pairs: Option<(u32, u32)>,
+    /// The counters were zeroed in the entry block: the index of this thread's console wave's
+    /// counter, and of its second pair of exchange dwords.
+    meet_ready: Option<(V, V)>,
+    /// The program's input lane masks were exchanged ([`Lower::mask_made`]).
+    inputs_balloted: bool,
+    /// A meeting was asked for where a wait cannot be put (not in the block being made): the
+    /// translation is refused.
+    meet_refused: bool,
+    /// With pair meetings: the lane masks to exchange where they are made, when an earlier
+    /// lowering found them ([`take_pair_asked`]); `None`: every one.
+    meet_only: Option<HashSet<Value>>,
+    /// With pair meetings: the lane masks an instruction or a join asked for as numbers.
+    meet_asked: HashSet<Value>,
+    /// A mask is being exchanged because it was just made ([`Lower::mask_made`]), not asked for.
+    meet_making: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
@@ -1874,6 +1897,40 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_pair_meetings`].
+    static PAIR_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_pair_meetings`]: the lane masks to exchange where they are made.
+    static PAIR_ONLY: std::cell::RefCell<Option<HashSet<Value>>> = const { std::cell::RefCell::new(None) };
+    /// See [`take_pair_asked`].
+    static PAIR_ASKED: std::cell::RefCell<HashSet<Value>> = std::cell::RefCell::new(HashSet::new());
+}
+
+/// Runs `f` with the two host waves of a console wave meeting each other alone wherever the
+/// lowering makes them meet ([`Lower::meet_halves`]): a counter of their own in LDS and a wait
+/// for it, instead of a group barrier. For console wave64 programs of several console waves
+/// whose branches are taken wave-wide (`widen`): a console wave may be in a branch the others
+/// do not take (Grand Theft Auto VI's 02384a60fda6f2d0 runs its list section in its first
+/// console wave alone, `v0 < 64`), where a group barrier would wait for threads that never
+/// come.
+///
+/// A lane mask read as a number is the two halves' ballots, exchanged at a meeting, and a
+/// wait cannot be put in a block made before: so masks are exchanged where they are made.
+/// With `only` none, every one is (484 meetings in that program of 470 instructions, which
+/// then took some 60 ms of a frame on an RTX 3050); the lowering notes the ones that were
+/// asked for ([`take_pair_asked`]), and with those as `only` the others are left alone.
+pub(super) fn with_pair_meetings<R>(only: Option<HashSet<Value>>, f: impl FnOnce() -> R) -> R {
+    let was = PAIR_MEETINGS.replace(true);
+    let was_only = PAIR_ONLY.replace(only);
+    let r = f();
+    PAIR_ONLY.set(was_only);
+    PAIR_MEETINGS.set(was);
+    r
+}
+
+/// The lane masks the last lowering with pair meetings that came out was asked for as
+/// numbers, by an instruction or a join (not those it only exchanged because they were made).
+pub(super) fn take_pair_asked() -> HashSet<Value> {
+    PAIR_ASKED.take()
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -2300,6 +2357,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut meet_pairs: Option<(u32, u32)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -2454,6 +2512,11 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
+            if PAIR_MEETINGS.get() && wave == 32 && x.native.wave64 && group > 64 {
+                // (a counter and a second pair of exchange dwords for each console wave)
+                meet_pairs = Some((s.lds_dwords, group / 64));
+                s.lds_dwords += 3 * (group / 64);
+            }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
@@ -2603,6 +2666,13 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            meet_pairs,
+            meet_ready: None,
+            meet_refused: false,
+            meet_only: PAIR_ONLY.with_borrow(|only| only.clone()),
+            meet_asked: HashSet::new(),
+            meet_making: false,
+            inputs_balloted: false,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -3029,6 +3099,7 @@ impl<'a> Lower<'a> {
                     let tb = bits(self, total);
                     let c = self.cur;
                     let (lo, _) = self.exchange_halves(c, tb);
+                    let c = self.cur;
                     let lo = back(self, lo);
                     let cl = self.console_lane();
                     let k32 = self.s.m.i32(32);
@@ -3039,8 +3110,7 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let rb = bits(self, r);
-                    let c = self.cur;
-                    let (lo, hi) = self.exchange_halves(c, rb);
+                    let (lo, hi) = self.exchange_halves(self.cur, rb);
                     // A console wave with no upper half (the last of a group whose threads
                     // past a multiple of 64 are 32 or fewer) gets 0 for it from the exchange;
                     // it is the operation's identity (not 0 for MIN, AND or a signed MAX).
@@ -3365,8 +3435,25 @@ impl<'a> Lower<'a> {
                     self.join_scalars(b);
                 }
             }
+            if self.meet_pairs.is_some() && !self.inputs_balloted {
+                // (the program's own lane masks, EXEC on entry among them: their exchange
+                // in the block every lane starts in, while it is the one being made)
+                self.inputs_balloted = true;
+                let inputs: Vec<Value> = p.inputs.iter().map(|&(_, v)| v).collect();
+                for v in inputs {
+                    self.mask_made(v);
+                }
+            }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
+            }
+            if self.meet_pairs.is_some() {
+                // (lane masks a join makes, carried around loops: their exchange at the
+                // block's start, while it is the one being made)
+                let phis: Vec<Value> = p.blocks[b].phis.iter().map(|phi| phi.value).collect();
+                for v in phis {
+                    self.mask_made(v);
+                }
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
@@ -3374,6 +3461,13 @@ impl<'a> Lower<'a> {
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
+                    }
+                    if self.meet_pairs.is_some() {
+                        // (lane masks a whole-wave section made: exchanged while its block is
+                        // the one being made, as [`Self::masks_made`] after an instruction)
+                        for j in i + 1..end {
+                            self.masks_made(&p.blocks[b].insts[j]);
+                        }
                     }
                     i = end;
                     continue;
@@ -3386,8 +3480,20 @@ impl<'a> Lower<'a> {
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
+            // (a wave-wide branch's halves may meet in its exit, the branch then leaving from
+            // the block after the wait)
+            self.tail[b] = Some(self.cur);
         }
         self.fill_phis()?;
+        if self.meet_refused {
+            return Err(Stop::Fail(ShaderError::Unsupported {
+                offset: 0,
+                what: "a meeting of a console wave's halves where a wait cannot be put",
+            }));
+        }
+        if self.meet_pairs.is_some() {
+            PAIR_ASKED.set(std::mem::take(&mut self.meet_asked));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4598,6 +4704,19 @@ impl<'a> Lower<'a> {
             None => (v, false),
         };
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
+        if self.meet_pairs.is_some() && !self.meet_making {
+            self.meet_asked.insert(lo);
+            if self
+                .meet_only
+                .as_ref()
+                .is_some_and(|only| !only.contains(&lo))
+                && !self.ballots.contains_key(&lo)
+            {
+                // (one the earlier lowering was not asked for, so not exchanged where it was
+                // made: its meeting would come where a wait cannot be put)
+                self.meet_refused = true;
+            }
+        }
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
@@ -4623,7 +4742,10 @@ impl<'a> Lower<'a> {
             Some(&xy) => xy,
             None => {
                 let at = match self.def_block.get(&lo) {
-                    // Program inputs (EXEC on entry).
+                    // Program inputs (EXEC on entry); with pair meetings in the first block's
+                    // start, where they are asked for first ([`Self::mask_made`]): a wait
+                    // cannot be put in the entry block once another is being made.
+                    None if self.meet_pairs.is_some() => self.cur,
                     None => self.s.entry,
                     Some(&b) if b == self.cur_ir => self.cur,
                     Some(&b) => self.tail[b].ok_or("a lane mask written after its use")?,
@@ -5318,6 +5440,9 @@ impl<'a> Lower<'a> {
         }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
+        if self.meet_pairs.is_some() {
+            return self.exchange_at_one_meeting(at, pair, mine);
+        }
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -5325,7 +5450,7 @@ impl<'a> Lower<'a> {
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
         self.s.m.store(at, ptr, mine);
-        self.group_sync(at);
+        let at = self.meet_halves(at);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
         let p0 = self.s.m.element(at, lds, pair);
@@ -5333,7 +5458,7 @@ impl<'a> Lower<'a> {
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
-        self.group_sync(at);
+        self.meet_halves(at);
         (lo, hi)
     }
 
@@ -5394,7 +5519,10 @@ impl<'a> Lower<'a> {
             return Err(DIVERGENT_MASK_EXCHANGE);
         }
         let some = self.s.m.cast(at, Cast::ZExt, some, i32t);
+        let current = at == self.cur;
         let (lo, hi) = self.exchange_halves(at, some);
+        // (the exchange may have gone on in a block after a meeting: [`Self::meet_halves`])
+        let at = if current { self.cur } else { at };
         let both = self.s.m.bin(at, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(at, pred::NE, both, z))
@@ -6561,9 +6689,14 @@ impl<'a> Lower<'a> {
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
-            let mode = self.s.m.i32(meeting_mode());
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            if self.meet_pairs.is_some() {
+                self.meet_halves(self.cur);
+            } else {
+                let mode = self.s.m.i32(meeting_mode());
+                let void = self.s.t.void;
+                self.s
+                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            }
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
@@ -6575,6 +6708,9 @@ impl<'a> Lower<'a> {
             && super::builder_fences();
         if ordered {
             self.memory_fence();
+        }
+        if self.meet_pairs.is_some() {
+            self.masks_first(inst);
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
@@ -6624,7 +6760,7 @@ impl<'a> Lower<'a> {
         if ordered && r.is_ok() {
             self.memory_fence();
         }
-        match r {
+        let r = match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
             Err(why) => {
@@ -6633,7 +6769,13 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
+        };
+        // (whether the instruction's own values were made or not: a mask's ballot is made
+        // from the structure's lane bits)
+        if r.is_ok() && self.meet_pairs.is_some() {
+            self.masks_made(inst);
         }
+        r
     }
 
     /// Writes to buffers made before are seen, by every group, before those made after.
@@ -6645,6 +6787,10 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        if self.meet_pairs.is_some() {
+            self.meet_halves(self.cur);
+            return;
+        }
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -10173,11 +10319,10 @@ impl<'a> Lower<'a> {
                     let ptr = self.s.m.element(self.cur, lds, k);
                     self.s.m.store(self.cur, ptr, a);
                     self.end_guarded(at, &[]);
-                    let c2 = self.cur;
-                    self.group_sync(c2);
+                    let c2 = self.meet_halves(self.cur);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    self.group_sync(c2);
+                    self.meet_halves(c2);
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);
@@ -10259,7 +10404,9 @@ impl<'a> Lower<'a> {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                         let (lo_has, hi_has) = self.exchange_halves(c, has);
+                        let c = self.cur;
                         let (lo, hi) = self.exchange_halves(c, mine);
+                        let c = self.cur;
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
@@ -13956,6 +14103,8 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let (lo, hi) = self.exchange_halves(c, x);
+        // (with pair meetings the exchange goes on in the block after its waits)
+        let c = self.cur;
         let i32t = self.s.t.i32;
         // UMax (dx.op 39)
         self.s

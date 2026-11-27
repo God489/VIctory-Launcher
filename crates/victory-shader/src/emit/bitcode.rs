@@ -830,12 +830,40 @@ impl Module {
         let mut inst_id = base;
         // The operands of variable-length records, reused across them.
         let mut r: Vec<u64> = Vec::new();
-        for b in layout.iter().map(|&b| &self.blocks[b]) {
+        for (lb, b) in layout.iter().map(|&b| (b, &self.blocks[b])) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
                     let a = abs(v);
-                    assert!(a < inst_id, "forward reference outside a phi");
+                    if a >= inst_id {
+                        // (for the message: the block the value used is made in)
+                        let from = match v {
+                            V::Inst(d) => self
+                                .blocks
+                                .iter()
+                                .position(|blk| blk.phis.contains(&d) || blk.body.contains(&d))
+                                .unwrap_or(usize::MAX),
+                            _ => usize::MAX,
+                        };
+                        let callee = match &inst.op {
+                            Op::Call(f, args) => format!(
+                                " = {} {:?}",
+                                self.funcs.get(*f as usize).map_or("?", |f| f.name.as_str()),
+                                args.first().and_then(|a| match a {
+                                    V::Const(c) =>
+                                        self.consts.get(*c as usize).map(|c| format!("{:?}", c.1)),
+                                    _ => None,
+                                })
+                            ),
+                            _ => String::new(),
+                        };
+                        panic!(
+                            "forward reference outside a phi: in block {lb} (layout {}), {:?}{callee} uses {v:?} made in block {from} (layout {})",
+                            pos[lb],
+                            inst.op,
+                            pos.get(from).copied().unwrap_or(u64::MAX)
+                        );
+                    }
                     u64::from(inst_id - a)
                 };
                 match &inst.op {

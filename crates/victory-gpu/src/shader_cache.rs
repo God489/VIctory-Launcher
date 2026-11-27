@@ -144,6 +144,16 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Switches of a wave64 program's form added since, only when set: the translations
+        // cached without them keep their key.
+        for name in ["VICTORY_LDS_ATOMICS", "VICTORY_WIDE_GROUPS"] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

@@ -94,12 +94,21 @@ pub(super) fn translate(native: &NativeProgram, host_wave: u32) -> Result<HostSh
 /// What `native` stores in 2 groups on the host GPU, or why it did not run.
 fn run(native: &NativeProgram, host: &Host, host_wave: u32) -> Result<Vec<u32>, String> {
     let shader = translate(native, host_wave).map_err(|e| format!("refused: {e}"))?;
+    dispatch_two_groups(native, host, &shader)
+}
+
+/// `shader`, the translation of `native`, validated and run in 2 groups: what it stores.
+fn dispatch_two_groups(
+    native: &NativeProgram,
+    host: &Host,
+    shader: &HostShader,
+) -> Result<Vec<u32>, String> {
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
             .map_err(|e| format!("invalid DXIL: {e}"))?;
     }
     let (root, pso) = host
-        .compute_pipeline(&shader)
+        .compute_pipeline(shader)
         .map_err(|e| format!("pipeline: {e}"))?;
     let StageIo::Cs(io) = &native.io else {
         unreachable!()
@@ -466,4 +475,229 @@ fn check(open: bool) {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// What `native` stores in 2 groups through the wave-wide form alone ([`super::widen`], which
+/// the translation's last resort takes), for a host of 32-lane waves, with groups of several
+/// console waves taken (`VICTORY_WIDE_GROUPS=1`).
+fn run_widened(native: &NativeProgram, host: &Host) -> Result<Vec<u32>, String> {
+    let bytes = empty_container();
+    let c = Container::parse(&bytes).map_err(|e| e.to_string())?;
+    let p = crate::spill::build(native).map_err(|e| e.to_string())?;
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let groups = super::TEST_WIDE_GROUPS.replace(true);
+    let r = super::widen(&c, native, &p, false, false);
+    super::TEST_WIDE_GROUPS.set(groups);
+    lower::TEST_HOST_WAVE.set(was);
+    let (shader, wave) = r.map_err(|e| format!("refused: {e}"))?;
+    if wave != Some(32) {
+        return Err(format!("translated for waves of {wave:?}"));
+    }
+    dispatch_two_groups(native, host, &shader)
+}
+
+/// Groups of several console waves with a branch the first console wave takes alone
+/// (`v0 < 64`) and reads of its other half's lanes inside: taken wave-wide, the two host
+/// waves of that console wave meet each other alone ([`lower::with_pair_meetings`]), where a
+/// group barrier would wait for the second console wave, which never comes there. (Grand
+/// Theft Auto VI's 02384a60fda6f2d0, 128 threads, runs its list section so.) The cases: a
+/// read of lane 40 in the branch; a loop in it whose lanes leave at their own time, reading
+/// lane 40 each time and deciding wave-wide at its end; LDS written and read across the
+/// halves in it, with a read of lane 40 (a program reading other lanes, whose LDS accesses
+/// the translation orders between the halves). The second console wave keeps what it had.
+#[test]
+fn one_console_wave_alone_in_a_branch_meets_its_own_halves() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    // (name, body, LDS bytes, lane t's value)
+    let cases: [(&str, Vec<u32>, u32, fn(u32) -> u32); 3] = [
+        (
+            "lane 40 read in the first console wave's branch",
+            vec![
+                0x7E04_0287, // v_mov_b32 v2, 7
+                0x7D88_00C0, // v_cmp_gt_u32 vcc, 64, v0   (the first console wave)
+                0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+                0xBF88_0003, // s_cbranch_execz end
+                0xD760_0009,
+                0x0001_5100, // v_readlane_b32 s9, v0, 40
+                0x4A04_0009, // v_add_nc_u32 v2, s9, v0
+                0x88FE_0A7E, // end: s_or_b64 exec, exec, s[10:11]
+            ],
+            0,
+            |t| if t < 64 { 40 + t } else { 7 },
+        ),
+        (
+            "a loop the first console wave runs alone, reading lane 40",
+            vec![
+                0xBE89_0380, // s_mov_b32 s9, 0
+                0x7E04_0280, // v_mov_b32 v2, 0
+                0x7D88_00C0, // v_cmp_gt_u32 vcc, 64, v0   (the first console wave)
+                0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+                0xBF88_0006, // s_cbranch_execz end
+                // loop:
+                0xD760_0009,
+                0x0001_5100, // v_readlane_b32 s9, v0, 40
+                0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+                0x7D82_0102, // v_cmp_lt_u32 vcc, v2, v0
+                0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+                0xBF89_FFFA, // s_cbranch_execnz loop
+                // end:
+                0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+                0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+            ],
+            0,
+            |t| if t < 64 { 40 + t.max(1) } else { 0 },
+        ),
+        (
+            "LDS across the halves in the first console wave's branch",
+            vec![
+                0x7E04_0287, // v_mov_b32 v2, 7
+                0x7D88_00C0, // v_cmp_gt_u32 vcc, 64, v0   (the first console wave)
+                0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+                0xBF88_000C, // s_cbranch_execz end
+                0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+                0xD834_0000,
+                0x0000_0004, // ds_write_b32 v4, v0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x3A0A_00A0, // v_xor_b32 v5, 32, v0
+                0x340A_0A82, // v_lshlrev_b32 v5, 2, v5
+                0xD8D8_0000,
+                0x0200_0005, // ds_read_b32 v2, v5
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xD760_0009,
+                0x0001_5100, // v_readlane_b32 s9, v0, 40
+                0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+                0x88FE_0A7E, // end: s_or_b64 exec, exec, s[10:11]
+            ],
+            256,
+            |t| if t < 64 { (t ^ 32) + 40 } else { 7 },
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, body, lds, want) in cases {
+        for n in [128, 256] {
+            let mut native = program(&body, n);
+            if let StageIo::Cs(io) = &mut native.io {
+                io.rsrc2 |= lds.div_ceil(512) << 15;
+            }
+            let expect: Vec<u32> = (0..2).flat_map(|_| (0..n).map(want)).collect();
+            let line = match run_widened(&native, &host) {
+                Ok(out) if out == expect => format!("exact     {name}, {n} threads"),
+                Ok(out) => {
+                    let first = out
+                        .iter()
+                        .zip(&expect)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    format!(
+                        "WRONG     {name}, {n} threads: lane {first}: {} for {}",
+                        out.get(first).copied().unwrap_or(u32::MAX),
+                        expect[first]
+                    )
+                }
+                Err(e) => format!("NOT RUN   {name}, {n} threads: {e}"),
+            };
+            eprintln!("{line}");
+            if !line.starts_with("exact") {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} cases differ from the console:
+{}",
+        wrong.len(),
+        wrong.join(
+            "
+"
+        )
+    );
+}
+
+/// What a meeting of a console wave's two host waves costs ([`lower::with_pair_meetings`]):
+/// one thread group whose first console wave loops `turns` times, each turn reading lane 40
+/// (an exchange) and deciding wave-wide whether to go on (another), against the same with one
+/// turn. Prints the milliseconds; run with `--ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn what_a_pair_meeting_costs() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let body = |turns: u32| {
+        vec![
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7D88_00C0, // v_cmp_gt_u32 vcc, 64, v0   (the first console wave)
+            0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+            0xBF88_0007, // s_cbranch_execz end
+            // loop:
+            0xD760_0009,
+            0x0001_5100, // v_readlane_b32 s9, v0, 40
+            0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+            0x7D88_04FF,
+            turns,       // v_cmp_gt_u32 vcc, turns, v2
+            0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+            0xBF89_FFF9, // s_cbranch_execnz loop
+            // end:
+            0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+            0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+        ]
+    };
+    let time = |turns: u32, groups: u32| -> Result<f64, String> {
+        let native = program(&body(turns), 128);
+        let bytes = empty_container();
+        let c = Container::parse(&bytes).map_err(|e| e.to_string())?;
+        let p = crate::spill::build(&native).map_err(|e| e.to_string())?;
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let wide = super::TEST_WIDE_GROUPS.replace(true);
+        let r = super::widen(&c, &native, &p, false, false);
+        super::TEST_WIDE_GROUPS.set(wide);
+        lower::TEST_HOST_WAVE.set(was);
+        let (shader, _) = r.map_err(|e| format!("refused: {e}"))?;
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .map_err(|e| format!("pipeline: {e}"))?;
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud.clone()))],
+                        views: &[View::RawUav(128 * groups)],
+                        samplers: &[],
+                        groups: [groups, 1, 1],
+                    },
+                )
+                .map_err(|e| format!("dispatch: {e}"))?;
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            let out = out.into_iter().next().unwrap_or_default();
+            assert_eq!(out.first().copied(), Some(40 + turns), "lane 0 of group 0");
+            assert_eq!(out.get(64).copied(), Some(0), "lane 64 of group 0");
+        }
+        Ok(best)
+    };
+    for groups in [1, 64, 1024] {
+        let short = time(1, groups).unwrap_or_else(|e| panic!("{e}"));
+        let long = time(4000, groups).unwrap_or_else(|e| panic!("{e}"));
+        eprintln!(
+            "{groups} groups: 1 turn {short:.2} ms, 4,000 turns {long:.2} ms: {:.3} ms more, {:.2} us a turn (two exchanges)",
+            long - short,
+            (long - short) * 1000.0 / 4000.0
+        );
+    }
 }

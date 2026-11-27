@@ -737,13 +737,36 @@ pub fn emit(
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
 
+thread_local! {
+    /// Tests: [`wide_groups`] whatever the switch says.
+    #[cfg(test)]
+    static TEST_WIDE_GROUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`widen`] takes thread groups of several console waves (`VICTORY_WIDE_GROUPS=1`; off
+/// unless asked, when they are refused as before). The programs it then translates run exactly
+/// (`one_console_wave_alone_in_a_branch_meets_its_own_halves`), but every meeting of a console
+/// wave's two host waves is a wait at a counter, and such programs meet in loops: of Grand Theft
+/// Auto VI's four, the one a frame runs (02384a60fda6f2d0, the relocations of a heap of clipped
+/// triangles, one dispatch) took 19 ms of a frame on an RTX 3050 with two meetings an exchange
+/// and every lane at the counter (run Q19-timing-pairs2); without it nothing shows missing.
+fn wide_groups() -> bool {
+    #[cfg(test)]
+    if TEST_WIDE_GROUPS.get() {
+        return true;
+    }
+    std::env::var_os("VICTORY_WIDE_GROUPS").is_some_and(|v| v == "1")
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
-/// it translates or a branch cannot be widened. Only where a thread group is one console
-/// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// it translates or a branch cannot be widened. Where a thread group is one console wave the
+/// two host waves meet at group barriers. With several (a multiple of 64 threads), the
+/// console waves of a group decide differently, and a group barrier inside such a branch
+/// would wait for threads that never come: each console wave's two host waves meet each
+/// other alone instead ([`lower::with_pair_meetings`]).
 fn widen(
     c: &Container,
     native: &NativeProgram,
@@ -755,10 +778,19 @@ fn widen(
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
     };
+    let mut pairs = false;
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        // Several console waves, when asked ([`wide_groups`]): each console wave's two host
+        // waves meet each other alone ([`lower::with_pair_meetings`]), as a branch one console
+        // wave takes the others may not.
+        crate::native::StageIo::Cs(cs)
+            if wide_groups() && cs.threads.iter().product::<u32>().is_multiple_of(64) =>
+        {
+            pairs = true;
+        }
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -773,7 +805,11 @@ fn widen(
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, &io, &res);
+        let r = if pairs {
+            lower::with_pair_meetings(None, || emit_program(c, native, p, &st, &io, &res))
+        } else {
+            emit_program(c, native, p, &st, &io, &res)
+        };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -781,6 +817,20 @@ fn widen(
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
         if !stuck {
+            // Pair meetings: again, exchanging only the lane masks that lowering was asked
+            // for as numbers (it exchanged every mask where it was made); what came out
+            // first stays if this does not.
+            let r = match r {
+                Ok(first) if pairs => {
+                    let asked = lower::take_pair_asked();
+                    let again = lower::with_pair_meetings(Some(asked), || {
+                        emit_program(c, native, p, &st, &io, &res)
+                    });
+                    lower::take_needs();
+                    Ok(again.unwrap_or(first))
+                }
+                other => other,
+            };
             if why {
                 let order = ir::reverse_postorder(&p.blocks);
                 let mut rpo = vec![0usize; p.blocks.len()];
