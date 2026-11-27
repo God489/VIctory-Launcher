@@ -5595,6 +5595,42 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// Bytes of [`by_address`] copies given a side on the card (a few more
+/// than are, when one was turned down at the limit).
+static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The most bytes of [`by_address`] copies whose side shaders see is on the
+/// card: `VICTORY_MEMORY_CARD_MB`; else 1 GiB on a card whose budget is 12
+/// GiB or less, 4 GiB on others (as before).
+fn arena_card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let small = host().and_then(|h| h.video_memory()).is_some_and(|[budget, ..]| budget <= 12 << 30);
+        mb.unwrap_or(if small { 1024 } else { 4096 }) << 20
+    })
+}
+
+/// The bytes of the card the texture queue leaves free for the card sides
+/// of [`by_address`] copies not made yet, with the ray-tracing structure
+/// builder allowed (`VICTORY_BVH_BUILDER=1`; `VICTORY_ARENA_ROOM=0`: none,
+/// as before): up to [`arena_card_most`].
+///
+/// The title's ray tracing reads its structures by address, through copies
+/// of 905 MB in 16 arenas in the dorm on an RTX 3050 (run Q15-rt-on). The
+/// textures had filled the card first (7,188 MB in use of a budget of
+/// 7,023), so each arena's side the shaders read went to the PC's memory
+/// beside its CPU side: twice its bytes there. The PC's memory shared with
+/// the card reached 6,822 MB of its 7,437 and a list did not close
+/// (E_OUTOFMEMORY), the run ended.
+pub(crate) fn arena_room_kept() -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_ROOM").is_none_or(|v| v != "0")) || !crate::pipeline::builder_allowed() {
+        return 0;
+    }
+    arena_card_most().saturating_sub(ARENA_CARD_BYTES.load(Ordering::Relaxed))
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -5608,19 +5644,18 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    // At most so much on the card's own memory (4 GiB unless
-    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
-    let most = *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
-    });
+    // At most so much on the card's own memory ([`arena_card_most`]), and
+    // while it has room; past that the side shaders see is in the PC's
+    // memory.
+    let most = arena_card_most();
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let on_card = if room && ARENA_CARD_BYTES.fetch_add(len, Ordering::Relaxed) + len <= most {
+        let made = host.uav_buffer(len);
+        if made.is_none() {
+            ARENA_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        }
+        made
     } else {
         None
     };

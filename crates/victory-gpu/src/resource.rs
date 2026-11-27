@@ -1746,7 +1746,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, shared_budget, shared_used]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + crate::shadow::arena_room_kept()
+                + targets_room_kept()
                 < budget / 100 * room_percent()
                 && !shared_full(shared_budget, shared_used)
         }
@@ -2119,6 +2122,7 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
+                + crate::shadow::arena_room_kept()
                 + targets_room_kept();
             crate::host::vram_keep(budget, used)
         }
