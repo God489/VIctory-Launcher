@@ -119,9 +119,12 @@ trait Source: Send {
 /// screens (`VICTORY_AUTO_A`, on unless `0`): his own pad had to be picked
 /// up for every start screen and prompt before the world. A for 0.15 s of
 /// every 2.5 s, from 5 s after input starts, until the title draws its world
-/// ([`AutoA::WORLD_DRAWS`] draws a frame or more, for 3 s: the menus, logos
-/// and loading screens draw tens to hundreds) or for 10 minutes at most;
-/// then never again, so nothing is pressed in play or in a cutscene. The
+/// ([`AutoA::WORLD_DRAWS`] draws a frame or more, for a second: the menus,
+/// logos and loading screens draw tens to hundreds) or for 10 minutes at
+/// most; then never again, so nothing is pressed in play or in a cutscene.
+/// (It was 2,000 draws for 3 s: the shots a cutscene opens with draw 650 to
+/// 1,300, the presses went on through them, and in run Q27 the opening
+/// cutscene of Grand Theft Auto VI was skipped.) The
 /// press goes to the first pad there is (with the player's own buttons), or
 /// to the keyboard's stand-in.
 mod auto_a {
@@ -138,8 +141,8 @@ mod auto_a {
     }
 
     impl AutoA {
-        pub(super) const WORLD_DRAWS: f64 = 2000.0;
-        const WORLD_FOR: Duration = Duration::from_secs(3);
+        pub(super) const WORLD_DRAWS: f64 = 500.0;
+        const WORLD_FOR: Duration = Duration::from_secs(1);
         const FIRST: Duration = Duration::from_secs(5);
         const EVERY: u128 = 2500;
         const HELD: u128 = 150;
@@ -1413,9 +1416,9 @@ mod auto_a_tests {
     use std::time::Duration;
 
     /// A is pressed briefly and often through the menus, not in the first
-    /// seconds, and never again once the world has been drawn for 3 s (not
-    /// at a cutscene's first frames either); a dip in draws before that
-    /// starts the 3 s over.
+    /// seconds, and never again once the world has been drawn for a second
+    /// (a cutscene's first shots count: they draw as a world does); a dip in
+    /// draws before that starts the second over.
     #[test]
     fn a_is_pressed_through_the_menus_and_never_in_the_world() {
         let ms = Duration::from_millis;
@@ -1430,8 +1433,8 @@ mod auto_a_tests {
         let world = AutoA::WORLD_DRAWS;
         assert!(a.says(ms(62_500), world), "the world's first second: still pressing");
         assert!(!a.says(ms(64_000), menus), "a loading screen again");
-        assert!(a.says(ms(65_000), world), "the 3 s start over");
-        assert!(!a.says(ms(68_100), world), "drawn for 3 s: over");
+        assert!(a.says(ms(65_000), world), "the second starts over");
+        assert!(!a.says(ms(66_100), world), "drawn for a second: over");
         assert!(a.done);
         assert!(!a.says(ms(70_000), menus), "never again, even back in a menu");
     }
