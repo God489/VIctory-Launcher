@@ -128,6 +128,8 @@ struct Card {
     touched: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Whether it is counted in the small copies' share ([`card_small_share`]).
+    small: bool,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -303,7 +305,11 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    // (The small ones' share is not kept: they come first, as the world
+    // loads, and it fills before the textures do.)
+    let small = if card_small_share().is_some() { CARD_SMALL_BYTES.load(Ordering::Relaxed) } else { 0 };
+    let big = CARD_BYTES[0].load(Ordering::Relaxed).saturating_sub(small);
+    card_limits().1.min(SEEN).saturating_sub(big + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory.
@@ -347,8 +353,9 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+/// host has what it takes (`Host::card_ready`); and whether it is counted
+/// in the small copies' share ([`card_small_share`]).
+fn card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     let there = card_room_for(size);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
@@ -360,7 +367,79 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, false))
+}
+
+/// Copies under this many bytes are small ones: the title has thousands
+/// (3,236 under 1 MiB in run Q3-own-blocks, 24.5 MB of bytes), and each
+/// takes 64 KiB of the card however few its bytes (about 200 MB there).
+const SMALL_CARD_COPY: u64 = 1 << 20;
+
+/// Bytes alive of small copies' card sides counted in their share (in
+/// [`CARD_BYTES`] too).
+static CARD_SMALL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether small copies ([`SMALL_CARD_COPY`]) have a share of their own of
+/// the card's room for copies, a quarter of [`card_limits`]' second number
+/// (`VICTORY_CARD_SMALL_MB` another), and the big ones the whole of it (on
+/// by default; `VICTORY_CARD_SMALL_SHARE=0`: one budget for all, first come
+/// first served, as before).
+///
+/// Small copies are only made since `VICTORY_CARD_BUFFERS_MIN_KB` (the
+/// launcher's sets it to 64 where memory is limited): with it they came
+/// first, as the world loaded, and took the room the big ones were kept it
+/// for. On an RTX 3050 (a budget of 512 MB) the copies held 511 MB when the
+/// title's 21 MB buffer of its upscaler's network came at the scene's start,
+/// and it was turned down: the six programs that read and write it (their
+/// code is 8-bit dot products, `v_dot4c_i32_i8`) did it over the bus, 120 ms
+/// of the card's 270 a frame (runs Q3-own-blocks, Q4-gpu-timing). With the
+/// small ones kept out (`VICTORY_CARD_BUFFERS_MIN_KB=1024`) it had its copy
+/// on the card, and the frame went from 295 ms to 124 (run Q7-card-1mb).
+fn card_small_share() -> Option<u64> {
+    static SHARE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        if std::env::var_os("VICTORY_CARD_SMALL_SHARE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let mb = std::env::var("VICTORY_CARD_SMALL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        Some(mb.map_or(card_limits().1 / 4, |mb| mb << 20))
+    })
+}
+
+/// What [`card_count_in`] decides for a copy of `size` bytes, with `small`
+/// bytes in the small copies' share and `all` bytes of copies in all:
+/// counted as a small one (`Some(true)`), as a big one (`Some(false)`), or
+/// turned down. With a `share`, small ones fill it and big ones `most`
+/// besides; without, all fill `most`.
+fn card_share_says(size: u64, small: u64, all: u64, share: Option<u64>, most: u64) -> Option<bool> {
+    match share {
+        Some(share) if size < SMALL_CARD_COPY => (small + size <= share).then_some(true),
+        Some(_) => (all.saturating_sub(small) + size <= most).then_some(false),
+        None => (all + size <= most).then_some(false),
+    }
+}
+
+/// Counts a copy of `size` bytes in, if [`card_share_says`] so: whether as
+/// a small one. (Two threads may both be let in at the line: a few copies
+/// over it, as a budget of 512 MB allows.)
+fn card_count_in(size: u64, most: u64) -> Option<bool> {
+    let share = card_small_share();
+    let small = CARD_SMALL_BYTES.load(Ordering::Relaxed);
+    let all = CARD_BYTES[0].load(Ordering::Relaxed);
+    let counted_small = card_share_says(size, small, all, share, most)?;
+    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    if counted_small {
+        CARD_SMALL_BYTES.fetch_add(size, Ordering::Relaxed);
+    }
+    Some(counted_small)
+}
+
+/// Gives back what [`card_count_in`] counted.
+fn card_count_out(size: u64, small: bool) {
+    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if small {
+        CARD_SMALL_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -378,7 +457,7 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     if !cards() {
         return None;
     }
@@ -410,13 +489,16 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         if n <= 64 || n.is_multiple_of(32) {
             tracing::info!(
                 "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
-                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
+                 {} MB; the copies made hold {} MB of at most {} MB, and small ones {} MB of their share of {} MB \
+                 (VICTORY_CARD_SMALL_SHARE); {} buffers turned down so far ({} MB), frame {}",
                 size >> 10,
                 used >> 20,
                 budget >> 20,
                 (budget / 100 * hundredths) >> 20,
-                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                CARD_BYTES[0].load(Ordering::Relaxed).saturating_sub(CARD_SMALL_BYTES.load(Ordering::Relaxed)) >> 20,
                 most >> 20,
+                CARD_SMALL_BYTES.load(Ordering::Relaxed) >> 20,
+                card_small_share().unwrap_or(0) >> 20,
                 n,
                 bytes >> 20,
                 crate::frame::current()
@@ -424,15 +506,12 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
+    let small = card_count_in(size, most)?;
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        card_count_out(size, small);
     }
-    buffer
+    Some((buffer?, small))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -2638,6 +2717,9 @@ impl Drop for Shadow {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                if card.small {
+                    CARD_SMALL_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -4734,6 +4816,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                small: false,
             });
         }
         let shadow = Arc::new(shadow);
@@ -4890,6 +4973,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
             size: len as u64,
+            small: false,
         });
         Some(shadow)
     }
@@ -5297,7 +5381,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
         let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
+            Some((on_card, small)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -5311,6 +5395,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                 touched: Default::default(),
                     size,
+                    small,
                 };
                 (on_card, Some(card))
             }
@@ -5559,6 +5644,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         size: len,
+        small: false,
     });
     let shadow = Arc::new(shadow);
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
@@ -5795,6 +5881,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len,
+                small: false,
             };
             (on_card, Some(card))
         }
@@ -6046,6 +6133,50 @@ pub(crate) fn exact_line(frames: f64) {
         spared as f64 / frames,
         spare_bytes >> 10
     );
+}
+
+#[cfg(test)]
+mod card_share_tests {
+    use super::{SMALL_CARD_COPY, card_share_says};
+
+    /// As in run Q3-own-blocks on an RTX 3050 (a budget of 512 MB for copies
+    /// in the card's memory): the small copies come first as the world loads
+    /// (3,236 of them, each 64 KiB on the card), the big ones after, the
+    /// title's 21 MB network buffer last, at the scene's start. In one budget
+    /// it is turned down; with the small ones' share (a quarter) the small
+    /// ones stop at it and the big one has its copy.
+    #[test]
+    fn small_copies_cannot_take_the_room_of_the_big_ones() {
+        const MB: u64 = 1 << 20;
+        let (most, granule) = (512 * MB, 64 << 10);
+        let big = [24 * MB, 25 * MB, 45 * MB, 25 * MB, 50 * MB, 24 * MB];
+        let network = 21 * MB;
+        let run = |share: Option<u64>| {
+            let (mut small, mut all) = (0, 0);
+            let mut turned_down_small = 0;
+            for _ in 0..3236 {
+                match card_share_says(granule, small, all, share, most) {
+                    Some(true) => (small, all) = (small + granule, all + granule),
+                    Some(false) => all += granule,
+                    None => turned_down_small += 1,
+                }
+            }
+            // 36 copies of 1 to 16 MiB, 132 MB, then the big ones.
+            for size in std::iter::repeat_n(132 * MB / 36, 36).chain(big) {
+                if card_share_says(size, small, all, share, most).is_some() {
+                    all += size;
+                }
+            }
+            (card_share_says(network, small, all, share, most), turned_down_small, small)
+        };
+        let (old, _, _) = run(None);
+        assert_eq!(old, None, "one budget: the network's buffer is turned down");
+        let (new, turned_down, small) = run(Some(most / 4));
+        assert_eq!(new, Some(false), "its own budget: the network's buffer has its copy");
+        assert_eq!(small, most / 4, "the small ones fill their share");
+        assert_eq!(turned_down, 3236 - (most / 4 / granule) as usize);
+        assert!(granule < SMALL_CARD_COPY);
+    }
 }
 
 #[cfg(test)]
