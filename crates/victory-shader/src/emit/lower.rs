@@ -1397,6 +1397,10 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     pass(&mut kind, &mut firsts, true)
 }
 
+/// The most LDS a thread group may have in D3D12 (`D3D12_CS_TGSM_REGISTER_COUNT`), in dwords:
+/// 32 KiB, which the validator holds a program to.
+const LDS_MOST_DWORDS: u32 = 8192;
+
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence; the fence alone with
 /// `VICTORY_GROUP_SYNC=0` ([`super::group_sync`]).
@@ -1470,7 +1474,7 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
     let flags_on = std::env::var_os("VICTORY_LDS_FLAGS").is_none_or(|v| v != "0");
     for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
-        if !(flags_on && lds_flag_region(p, st, &blocks)) {
+        if !(flags_on && lds_flag_region(p, st, &blocks)) && !lds_atomic_region(p, st, &blocks) {
             return None;
         }
     }
@@ -1505,9 +1509,8 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
 /// writes is the flag's own constant, which the write it missed has already put there. So the
 /// flag ends up raised exactly when some lane raises it, as on the console, and no other word
 /// or register depends on when it was seen.
-fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
-    let inside: HashSet<usize> = blocks.iter().copied().collect();
-    // where each value is written: (block, instruction)
+/// Where each value of `p` is written: (block, instruction).
+fn value_defs(p: &Program) -> HashMap<Value, (usize, usize)> {
     let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -1516,6 +1519,18 @@ fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
             }
         }
     }
+    def
+}
+
+/// A VGPR value a `v_mov_b32` of a constant wrote, unguarded or under the same guard as `at`
+/// (block, instruction): the constant.
+fn vmov_constant(
+    p: &Program,
+    st: &Structured,
+    def: &HashMap<Value, (usize, usize)>,
+    v: Option<Value>,
+    at: (usize, usize),
+) -> Option<u32> {
     let inline = |op: &Operand| -> Option<u32> {
         match *op {
             Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
@@ -1524,21 +1539,98 @@ fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
             _ => None,
         }
     };
-    // a VGPR value a `v_mov_b32` of a constant wrote, unguarded or under the same guard as `at`
-    let constant = |v: Option<Value>, at: (usize, usize)| -> Option<u32> {
-        let (b, i) = *def.get(&v?)?;
-        let inst = &p.blocks[b].insts[i];
-        if inst.name() != "v_mov_b32" {
-            return None;
+    let (b, i) = *def.get(&v?)?;
+    let inst = &p.blocks[b].insts[i];
+    if inst.name() != "v_mov_b32" {
+        return None;
+    }
+    let guard = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten();
+    let same = guard.is_none() || (b == at.0 && guard == st.guards[at.0][at.1]);
+    let Fields::Valu(valu) = &inst.fields else { return None };
+    if !same || valu.dpp.is_some() || valu.sdwa.is_some() {
+        return None;
+    }
+    inline(valu.src.first()?)
+}
+
+/// Whether a lane-branch region (`blocks`, see [`lds_meetings`]) that both reads and writes
+/// LDS writes it only by atomics its reads cannot see, so that it may run as two host waves
+/// with group barriers at its edges alone. An atomic ends at the same word whatever order the
+/// two halves take turns in, and each lane gets an old value of its own; a read of other words
+/// does not care when it ran. Taken when:
+/// - every LDS write in it is an atomic of [`lds_reservation`]'s (`ds_add_rtn_u32` ...) at a
+///   constant address (a `v_mov_b32` of a constant, [`vmov_constant`]);
+/// - every LDS read in it reads one address (`ds_read_b32`, `_b64`, `_b96`, `_b128`, `_u8`,
+///   `_i8`, `_u16`, `_i16`) at a constant address, or at one its offset alone puts past every
+///   atomic's word (the address register is unsigned), and touches none of those words.
+///
+/// Grand Theft Auto VI's 6b82bc7d22016cb5, which its ray tracing runs: the first lane
+/// reserves a list's slots at LDS 4 (`ds_add_rtn_u32`) in a loop whose lanes leave at their
+/// own time, and the loop reads LDS 0 and words from 16 on. Refused before ("an LDS read and
+/// write in one lane-branch region"), it kept 64-lane waves, which an NVIDIA card cannot run.
+/// `VICTORY_LDS_ATOMICS=0` refuses such regions, as before.
+fn lds_atomic_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
+    if std::env::var_os("VICTORY_LDS_ATOMICS").is_some_and(|v| v == "0") {
+        return false;
+    }
+    let def = value_defs(p);
+    let mut atomics: Vec<u32> = Vec::new();
+    // (from, to): a read's bytes, `to` None when only its start is known
+    let mut reads: Vec<(u32, Option<u32>)> = Vec::new();
+    for &b in blocks {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let name = inst.name();
+            let Fields::Ds { addr, offset0, offset1, gds, .. } = &inst.fields else {
+                continue;
+            };
+            if name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            if *gds {
+                return false;
+            }
+            let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
+            let base = match *addr {
+                Some(Operand::Vector { reg, .. }) => vmov_constant(p, st, &def, inst.read(Reg::V(reg)), (b, i)),
+                _ => return false,
+            };
+            if lds_reservation(name).is_some() {
+                let Some(base) = base else { return false };
+                atomics.push(base.wrapping_add(offset));
+                continue;
+            }
+            let size = match name {
+                "ds_read_b32" => 4,
+                "ds_read_b64" => 8,
+                "ds_read_b96" => 12,
+                "ds_read_b128" => 16,
+                "ds_read_u8" | "ds_read_i8" => 1,
+                "ds_read_u16" | "ds_read_i16" => 2,
+                // any other write, or two addresses at once
+                _ => return false,
+            };
+            reads.push(match base {
+                Some(base) => {
+                    let from = base.wrapping_add(offset);
+                    (from, Some(from.saturating_add(size)))
+                }
+                None => (offset, None),
+            });
         }
-        let guard = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten();
-        let same = guard.is_none() || (b == at.0 && guard == st.guards[at.0][at.1]);
-        let Fields::Valu(valu) = &inst.fields else { return None };
-        if !same || valu.dpp.is_some() || valu.sdwa.is_some() {
-            return None;
-        }
-        inline(valu.src.first()?)
-    };
+    }
+    !atomics.is_empty()
+        && reads.iter().all(|&(from, to)| {
+            atomics.iter().all(|&a| match to {
+                Some(to) => to <= a || a.saturating_add(4) <= from,
+                None => a.saturating_add(4) <= from,
+            })
+        })
+}
+
+fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
+    let inside: HashSet<usize> = blocks.iter().copied().collect();
+    let def = value_defs(p);
+    let constant = |v: Option<Value>, at: (usize, usize)| -> Option<u32> { vmov_constant(p, st, &def, v, at) };
     // every LDS access: (block, index, is_read, address)
     let mut access: Vec<(usize, usize, bool, u32)> = Vec::new();
     let mut stored: Option<u32> = None;
@@ -2302,8 +2394,11 @@ impl<'a> Lower<'a> {
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
+                                // (none with each host wave on its own, which exchanges nothing)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                if !LOCAL_WAVES.get() {
+                                    s.lds_dwords += 2 * group.div_ceil(64);
+                                }
                             }
                         }
                     }
@@ -2345,7 +2440,16 @@ impl<'a> Lower<'a> {
                     eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
                 }
             }
-            if wave == 32 && x.native.wave64 {
+            // (Not where that dword would take the group past D3D12's 32 KiB of LDS, with each host
+            // wave on its own and a row of whole console waves: then a host wave's 32 threads are
+            // the row's next 32 as the host numbers them, and the idiom does not care which wave a
+            // thread is in. Grand Theft Auto VI's 6b82bc7d22016cb5 has 32 KiB of its own.)
+            let fits = !(LOCAL_WAVES.get()
+                && s.lds_dwords >= LDS_MOST_DWORDS
+                && cs.threads[1] == 1
+                && cs.threads[2] == 1
+                && cs.threads[0].is_multiple_of(64));
+            if wave == 32 && x.native.wave64 && fits {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
