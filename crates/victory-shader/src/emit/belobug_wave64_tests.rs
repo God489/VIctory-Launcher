@@ -21,6 +21,15 @@ impl Target {
     }
 }
 
+/// One test at a time on the GPU, as the translator's other GPU tests ([`super::valu_tests`]):
+/// run side by side, these stalled together in one run of four or five on an RTX 3050 (twelve
+/// of them still running after a minute, the card idle).
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// This machine's GPU only: `VICTORY_TEST_HOST_WAVE` (32 unless set) is its most lanes.
 fn adapters() -> Result<Vec<String>, String> {
     Ok(vec!["this GPU".to_owned()])
@@ -162,6 +171,7 @@ fn run(host: &Host, native: &crate::NativeProgram, groups: u32) -> Result<Vec<u3
 
 #[test]
 fn in_half_lane_reads_match_the_console_on_every_adapter() {
+    let _one = one_at_a_time();
     let Ok(names) = adapters() else {
         eprintln!("no DXGI; skipped");
         return;
@@ -231,6 +241,7 @@ fn program_3d(threads: [u32; 3]) -> crate::NativeProgram {
 
 #[test]
 fn three_dimensional_groups_keep_the_consoles_lanes() {
+    let _one = one_at_a_time();
     let Ok(names) = adapters() else {
         eprintln!("no DXGI; skipped");
         return;
@@ -299,6 +310,7 @@ fn flow_case(label: &str, body: &[u32], threads: u32, want: impl Fn(u32) -> u32,
 /// 8 in the other.
 #[test]
 fn masks_read_whole_count_both_halves() {
+    let _one = one_at_a_time();
     let body = [
         0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
         0xBE89_106A, // s_bcnt1_i32_b64 s9, vcc
@@ -314,6 +326,7 @@ fn masks_read_whole_count_both_halves() {
 /// A lane of the other half: lane 40 is the upper half's lane 8.
 #[test]
 fn lane_reads_cross_halves() {
+    let _one = one_at_a_time();
     let body = [
         0xD760_0009,
         0x0001_5100, // v_readlane_b32 s9, v0, 40
@@ -327,6 +340,7 @@ fn lane_reads_cross_halves() {
 /// one at the exchange.
 #[test]
 fn exchanges_inside_a_branch_one_half_skips() {
+    let _one = one_at_a_time();
     let body = [
         0x7E04_0281, // v_mov_b32 v2, 1
         0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
@@ -352,6 +366,7 @@ fn exchanges_inside_a_branch_one_half_skips() {
 #[test]
 #[ignore = "needs the console flow (every lane of a console wave runs each block it runs, loops while any lane does), which this tree does not have"]
 fn loops_run_while_any_lane_of_the_console_wave_does() {
+    let _one = one_at_a_time();
     let body = [
         0xBE89_0380, // s_mov_b32 s9, 0
         0x7E04_0280, // v_mov_b32 v2, 0
@@ -377,6 +392,7 @@ fn loops_run_while_any_lane_of_the_console_wave_does() {
 /// although its host rows are 0 and 1 too.
 #[test]
 fn dpp_row_masks_name_console_rows() {
+    let _one = one_at_a_time();
     let body = [
         0x7E04_0281, // v_mov_b32 v2, 1
         0x7E04_02FA,
@@ -395,6 +411,7 @@ fn dpp_row_masks_name_console_rows() {
 #[test]
 #[ignore = "needs the console flow (every lane of a console wave runs each block it runs, loops while any lane does), which this tree does not have"]
 fn lane_writes_reach_lanes_outside_the_branch() {
+    let _one = one_at_a_time();
     let body = [
         0x7E04_0281, // v_mov_b32 v2, 1
         0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
@@ -419,6 +436,7 @@ fn lane_writes_reach_lanes_outside_the_branch() {
 #[test]
 #[ignore = "needs the console flow (every lane of a console wave runs each block it runs, loops while any lane does), which this tree does not have"]
 fn loops_with_an_exit_mask_grown_from_zero() {
+    let _one = one_at_a_time();
     let body = [
         0x4A02_0081, // v_add_nc_u32 v1, 1, v0
         0xBE8A_0480, // s_mov_b64 s[10:11], 0
@@ -497,6 +515,7 @@ const fn lds_read_mirror(n: u32) -> [u32; 5] {
 /// without 64-lane waves.
 #[test]
 fn lds_shared_within_one_console_wave_reads_the_other_half() {
+    let _one = one_at_a_time();
     let mut body = LDS_OWN.to_vec();
     body.extend(lds_read_mirror(0xBF)); // 63
     lds_case("LDS[63 - t] after LDS[t] = t", &body, 64, |t| 63 - t);
@@ -510,6 +529,7 @@ fn lds_shared_within_one_console_wave_reads_the_other_half() {
 /// lane reads before any lane writes.
 #[test]
 fn lds_reads_come_before_the_other_halfs_later_writes() {
+    let _one = one_at_a_time();
     let mut body = LDS_OWN.to_vec();
     body.extend([
         0x3A08_00A0, // v_xor_b32 v4, 32, v0
@@ -531,6 +551,7 @@ fn lds_reads_come_before_the_other_halfs_later_writes() {
 /// dwords inside a branch; then every lane reads its own dword.
 #[test]
 fn lds_writes_inside_a_branch_reach_the_other_half() {
+    let _one = one_at_a_time();
     let mut body = LDS_OWN.to_vec();
     body.extend([
         0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
@@ -562,6 +583,7 @@ fn lds_writes_inside_a_branch_reach_the_other_half() {
 /// program: the console flow with LDS.
 #[test]
 fn lane_reads_and_lds_in_one_console_wave() {
+    let _one = one_at_a_time();
     let mut body = LDS_OWN.to_vec();
     body.extend([
         0xD760_0009,
@@ -599,6 +621,7 @@ const LANE_AND_WAVE: [u32; 2] = [
 /// 96 and 80 threads: the last console wave has a lower half only.
 #[test]
 fn several_console_waves_count_their_own_masks() {
+    let _one = one_at_a_time();
     let mut body = LANE_AND_WAVE.to_vec();
     body.extend([
         0x4C0C_0AA8, // v_sub_nc_u32 v6, 40, v5
@@ -619,6 +642,7 @@ fn several_console_waves_count_their_own_masks() {
 /// take (the upper half has no lane there but meets the lower one).
 #[test]
 fn several_console_waves_read_their_own_lanes() {
+    let _one = one_at_a_time();
     let body = [
         0xD760_0009,
         0x0001_5100, // v_readlane_b32 s9, v0, 40
@@ -652,6 +676,7 @@ fn several_console_waves_read_their_own_lanes() {
 /// answered for itself (7 in the lower half).
 #[test]
 fn any_lane_of_the_console_wave_chooses_a_value() {
+    let _one = one_at_a_time();
     let scc = [
         0x7D84_00FF,
         36,          // v_cmp_eq_u32 vcc, 36, v0
@@ -671,6 +696,7 @@ fn any_lane_of_the_console_wave_chooses_a_value() {
 /// half, sets it).
 #[test]
 fn several_console_waves_read_masks_as_numbers() {
+    let _one = one_at_a_time();
     let mut first = LANE_AND_WAVE.to_vec();
     first.extend([
         0x7E04_0281, // v_mov_b32 v2, 1
@@ -729,6 +755,7 @@ fn several_console_waves_read_masks_as_numbers() {
 #[test]
 #[ignore = "needs the console flow (every lane of a console wave runs each block it runs, loops while any lane does), which this tree does not have"]
 fn several_console_waves_loop_on_their_own() {
+    let _one = one_at_a_time();
     let body = [
         0x2C02_0081, // v_lshrrev_b32 v1, 1, v0
         0x3602_02BF, // v_and_b32 v1, 63, v1
@@ -770,6 +797,7 @@ fn program_lds_bytes(body: &[u32], threads: u32, bytes: u32) -> crate::NativePro
 /// wave) without a barrier; the halves meet between the two.
 #[test]
 fn several_console_waves_share_lds_within_each() {
+    let _one = one_at_a_time();
     let Ok(names) = adapters() else {
         eprintln!("no DXGI; skipped");
         return;
@@ -836,6 +864,7 @@ const BELOW_16_PER_WAVE: u32 = 0x7D88_0306;
 /// and on hosts with them where the driver ran 32-lane waves.
 #[test]
 fn scalars_after_a_divergent_branch_are_the_console_waves() {
+    let _one = one_at_a_time();
     waves_case(
         "s9 set on both sides of a divergent if/else",
         &both_sides(BELOW_16_PER_WAVE),
@@ -899,6 +928,7 @@ fn wave_lanes(t: u32, n: u32) -> std::ops::Range<u32> {
 /// no upper half, which counts as the identity (for a minimum, not 0).
 #[test]
 fn whole_wave_reductions_combine_both_halves() {
+    let _one = one_at_a_time();
     let counts = [64, 48, 128, 96, 256];
     // v_add_nc_u32 / s_add_u32 over t.
     let sum = wave_reduce(0x25, 0, 0x80, 0);
@@ -950,6 +980,7 @@ const PREFIX_SUM: &[u32] = &[
 /// The prefix sum: the upper half adds the lower half's total.
 #[test]
 fn whole_wave_prefix_sums_carry_the_lower_half() {
+    let _one = one_at_a_time();
     waves_case(
         "inclusive WavePrefixSum(t)",
         PREFIX_SUM,
@@ -966,6 +997,7 @@ fn whole_wave_prefix_sums_carry_the_lower_half() {
 /// 64-lane waves, no console flow. Refused before on such hosts.
 #[test]
 fn permlanes_stay_in_their_half() {
+    let _one = one_at_a_time();
     let select = [
         0xBE8C_03FF,
         0x89AB_CDEF, // s_mov_b32 s12, 0x89abcdef
@@ -1043,6 +1075,7 @@ const RESTORE_EXEC: u32 = 0x88FE_0A7E; // s_or_b64 exec, exec, s[10:11]
 /// before.
 #[test]
 fn bpermute_reads_within_its_half() {
+    let _one = one_at_a_time();
     let mut body = TO_THE_OTHER_HALF.to_vec();
     body.extend(DS_BPERMUTE);
     for threads in [64, 128, 96, 32] {
@@ -1091,6 +1124,7 @@ fn permuted(t: u32, threads: u32, sends: impl Fn(u32) -> bool) -> u32 {
 /// Not translated at all before, on any host.
 #[test]
 fn permute_sends_within_its_half() {
+    let _one = one_at_a_time();
     let mut body = PAIRS_TO_THE_LOW_LANES.to_vec();
     body.extend(DS_PERMUTE);
     for threads in [64, 128, 96, 48, 32] {
@@ -1127,6 +1161,7 @@ fn permute_sends_within_its_half() {
 /// of one console wave and of several.
 #[test]
 fn permutes_in_the_console_flow() {
+    let _one = one_at_a_time();
     let read_40 = [
         0xD760_0009,
         0x0001_5100, // v_readlane_b32 s9, v0, 40
