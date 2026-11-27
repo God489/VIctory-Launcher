@@ -692,11 +692,39 @@ impl Memory {
                 .step_by(pages.len().div_ceil(12))
                 .map(|&p| format!("{:#x}", p * PAGE))
                 .collect();
+            // Why the pages still without a copy have none: `outside` the addresses the
+            // title's GPU memory has (below 4 GiB, past the directory); `uncommitted`;
+            // `unwatched` (committed, without a write watch: not memory this can follow);
+            // `waiting` (the title's, past this frame's or the run's limit).
+            let (mut outside, mut uncommitted, mut unwatched, mut waiting) =
+                (0u32, 0u32, 0u32, 0u32);
+            let mut first_unwatched = None;
+            for &page in &pages {
+                if self.copy_of(page).is_some() {
+                    continue;
+                }
+                let at = (page * PAGE) as usize;
+                if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 {
+                    outside += 1;
+                } else if !crate::texture::committed(at as *const u8, PAGE as usize) {
+                    uncommitted += 1;
+                } else if crate::watch::writes(at, at + PAGE as usize, true).is_none() {
+                    unwatched += 1;
+                    first_unwatched.get_or_insert(format!("{at:#x}"));
+                } else {
+                    waiting += 1;
+                }
+            }
             tracing::warn!(
                 frame = self.frame,
                 pages = pages.len(),
                 made,
                 held = self.pages.len(),
+                outside,
+                uncommitted,
+                unwatched,
+                waiting,
+                ?first_unwatched,
                 ?some,
                 "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
             );
