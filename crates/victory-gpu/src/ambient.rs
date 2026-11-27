@@ -121,6 +121,20 @@ fn air() -> f32 {
     })
 }
 
+/// How many times the estimate the light the title's own resolve left may be
+/// (`VICTORY_AMBIENT_MOST`, live with `VICTORY_LIVE`; 4 unset). Without rays
+/// what it left indoors is the probes' memory, in blocks of the picture's
+/// tiles: bright orange blocks on walls and people under 4 times the
+/// estimate (run Q8-small-share). Outdoors it is the sky's light, true.
+fn most() -> f32 {
+    let parse = |v: &str| v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 1.0);
+    if let Some(v) = crate::live::value("VICTORY_AMBIENT_MOST").as_deref().and_then(parse) {
+        return v;
+    }
+    static MOST: OnceLock<f32> = OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_AMBIENT_MOST").ok().as_deref().and_then(parse).unwrap_or(4.0))
+}
+
 /// How the slow mean of the light around follows the frames
 /// (`VICTORY_AMBIENT_SETTLE=<time constant in ms>[,<jump factor>[,<fresh
 /// seconds>]]`; unset: 250,3; 0: 0.04 of the way a frame, as before, which is 25
@@ -577,7 +591,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = follow(role).to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
