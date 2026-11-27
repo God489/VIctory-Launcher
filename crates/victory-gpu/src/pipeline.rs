@@ -77,6 +77,22 @@ impl std::fmt::Debug for Shader {
     }
 }
 
+/// The first shader name in a container: two capitals of a stage (`CS`,
+/// `PS`, `VS`, `MS`, `AS`, `GS`, `HS`, `DS`), an underscore, then three to
+/// 64 letters, digits or underscores (`CS_RaytracingResolve`).
+#[cfg(feature = "diagnostics")]
+fn name_in(bytes: &[u8]) -> Option<&str> {
+    const STAGES: [&[u8; 2]; 8] = [b"CS", b"PS", b"VS", b"MS", b"AS", b"GS", b"HS", b"DS"];
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    (2..bytes.len()).find_map(|i| {
+        if bytes[i] != b'_' || !STAGES.iter().any(|s| bytes[i - 2..i] == s[..]) || (i > 2 && word(bytes[i - 3])) {
+            return None;
+        }
+        let end = (i + 1..bytes.len().min(i + 65)).find(|&j| !word(bytes[j])).unwrap_or(bytes.len().min(i + 65));
+        (end - i > 3).then(|| std::str::from_utf8(&bytes[i - 2..end]).ok()).flatten()
+    })
+}
+
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
@@ -113,6 +129,13 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // Diagnostics (`VICTORY_LOG=victory_gpu::shader_names=debug`):
+            // the name the title's container gives the shader, for reports
+            // that name shaders by hash (the timing run's, the drops').
+            #[cfg(feature = "diagnostics")]
+            if let Some(name) = name_in(bytes) {
+                tracing::debug!(target: "victory_gpu::shader_names", stage, hash = &full.to_hex()[..16], name, "shader named");
+            }
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),

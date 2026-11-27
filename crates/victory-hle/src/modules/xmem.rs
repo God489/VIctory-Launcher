@@ -84,6 +84,20 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Diagnostics: the title's code that called, as an offset in its image
+/// (`game_scarlett_master.exe` +0x...; 0 if no frame lies in it).
+fn caller() -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let Some(image) = crate::runtime::main_image() else {
+        return 0;
+    };
+    let mut frames = [std::ptr::null_mut(); 8];
+    // SAFETY: room for the frames asked for.
+    let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    // (The title's image is some 180 MB; ours lies elsewhere.)
+    frames[..n].iter().map(|&f| f as usize).find(|&f| f > image && f - image < 256 << 20).map_or(0, |f| f - image)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -91,6 +105,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let asked_kind = kind;
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -174,7 +189,23 @@ pub extern "system" fn XMemVirtualAlloc(
             kind = format_args!("{kind:#x}"),
             flags = format_args!("{flags:#x}"),
             at = format_args!("{at:p}"),
+            caller = format_args!("{:#x}", caller()),
             "XMemVirtualAlloc"
+        );
+    } else {
+        // What the title does inside its reservations (commits, replaced
+        // placeholders): the host's reservation decides whether the kernel
+        // watches what is written there.
+        tracing::debug!(
+            base = format_args!("{base:p}"),
+            size,
+            asked = format_args!("{asked_kind:#x}"),
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{protect:#x}"),
+            at = format_args!("{at:p}"),
+            caller = format_args!("{:#x}", caller()),
+            "XMemVirtualAlloc at an address"
         );
     }
     if !at.is_null() && !placeholder {
@@ -322,6 +353,78 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// Blocks of [`XMemAllocDefault`] of this many bytes or more have a
+/// reservation of their own ([`own_blocks`]).
+const OWN_BLOCK: usize = 64 << 10;
+
+/// The blocks of [`XMemAllocDefault`] in reservations of their own, by
+/// address: their bytes.
+static OWN_BLOCKS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// Whether a block of [`XMemAllocDefault`] of [`OWN_BLOCK`] bytes or more is
+/// a reservation of its own, write-watched, in the addresses the console has
+/// title memory at (on by default; `VICTORY_XMEM_OWN_BLOCKS=0`: from the
+/// host heap, as before).
+///
+/// Grand Theft Auto VI takes buffers the card reads and writes from
+/// `XMemAllocDefault`, all at one place of its code (+0x4deb4ef), with
+/// attributes of graphics memory aligned to 64 KiB (0x30804000, 0x30808000,
+/// 0x70804000): 59 blocks by the dorm's first minute, 64 KiB to 82 MB. From
+/// the host heap they were memory the kernel does not watch (Windows'
+/// region kind 0x1, private and no more), so the GPU side could never ask
+/// what the title wrote in them: their host copies were "not watched",
+/// copied whole at every refresh (one of 21 MB twice a frame, 42 MB, and
+/// compared 21 MB more), and every submission that refreshed them while
+/// flights wrote them waited for those flights. Four such copies in every
+/// run: an 8-byte one of a 64 KiB block that shaders write, 128 KiB, 800 KiB
+/// and the 21 MB one; 127 to 134 ms of a frame of about 300 waited (runs
+/// Q1-trace and Q2b-va-watch, an RTX 3050, "title memory changed under
+/// shader writes | the memory is not watched"). The title's other memory
+/// for the card, its XMem reservations, was write-watched all along
+/// (decision 0007).
+fn own_blocks() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_XMEM_OWN_BLOCKS").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// [`XMemAllocDefault`]'s block in a reservation of its own: `size` bytes
+/// aligned to `align`, zeroed, write-watched, between 4 GiB and 2^40 as the
+/// console's title memory is ([`address_range`]). Null if the system
+/// refuses.
+fn own_block(size: usize, align: usize) -> *mut c_void {
+    let Some(bytes) = size.checked_next_multiple_of(OWN_BLOCK) else {
+        return std::ptr::null_mut();
+    };
+    let (lowest, highest) = address_range(GRAPHICS);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        // (Reservations start on 64 KiB anyway.)
+        Alignment: if align > OWN_BLOCK { align } else { 0 },
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new reservation; the parameter points at `requirements`,
+    // which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            bytes,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    };
+    if !at.is_null() {
+        OWN_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize, bytes);
+        victory_gpu::title_memory_allocated(at as usize, bytes);
+    }
+    at
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -336,6 +439,19 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    if size >= OWN_BLOCK && own_blocks() {
+        let at = own_block(size, layout.align());
+        tracing::debug!(
+            size,
+            attributes = format_args!("{attributes:#x}"),
+            at = format_args!("{at:p}"),
+            caller = format_args!("{:#x}", caller()),
+            "XMemAllocDefault in a reservation of its own"
+        );
+        if !at.is_null() {
+            return at;
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -348,19 +464,38 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
-    unsafe {
+    let user = unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
-        user.cast()
-    }
+        user
+    };
+    tracing::debug!(
+        size,
+        attributes = format_args!("{attributes:#x}"),
+        at = format_args!("{user:p}"),
+        caller = format_args!("{:#x}", caller()),
+        "XMemAllocDefault from the host heap"
+    );
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
+    }
+    if attributes & ALLOC_32BIT == 0 {
+        let own = OWN_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize));
+        if let Some(bytes) = own {
+            // What the GPU side noted of it first: the address may be other
+            // memory's the moment it is free.
+            victory_gpu::title_memory_freed(address as usize, bytes);
+            // SAFETY: a reservation of ours, the block's own.
+            unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+            return;
+        }
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
@@ -2013,6 +2148,48 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod own_block_tests {
+    use super::*;
+
+    /// A block of `XMemAllocDefault` of graphics memory, as Grand Theft Auto
+    /// VI asks for the buffers the card reads and writes, is memory the
+    /// kernel tells the pages written in, aligned as asked and where the
+    /// console has title memory; given back whole when freed. From the host
+    /// heap (`VICTORY_XMEM_OWN_BLOCKS=0`, and before) the kernel refused to
+    /// say, and the GPU side copied such blocks whole and waited for every
+    /// flight that wrote them.
+    #[test]
+    fn large_default_blocks_are_write_watched_in_console_addresses() {
+        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_FREE};
+        const PAGE: usize = 4096;
+        // Aligned to 64 KiB (16 at bit 24), a graphics memory type: as asked.
+        let attributes = 0x3080_4000;
+        let size = 0xd0000;
+        let at = XMemAllocDefault(size, attributes);
+        assert!(!at.is_null());
+        assert_eq!(at as usize % (64 << 10), 0);
+        assert!((1usize << 32..1 << 40).contains(&(at as usize)), "{at:p}");
+        // SAFETY: the block's own bytes; then the kernel's answer into room
+        // for every page.
+        unsafe { at.cast::<u8>().add(3 * PAGE + 1).write(7) };
+        let mut found = [std::ptr::null_mut::<c_void>(); 256];
+        let (mut count, mut granularity) = (found.len(), 0u32);
+        let refused = unsafe { GetWriteWatch(1, at, size, found.as_mut_ptr(), &mut count, &mut granularity) } != 0;
+        assert!(!refused, "the block is write-watched");
+        assert_eq!(&found[..count], &[unsafe { at.cast::<u8>().add(3 * PAGE) }.cast::<c_void>()]);
+        XMemFreeDefault(at, attributes);
+        // SAFETY: a query of our own address space.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        unsafe { VirtualQueryEx(GetCurrentProcess(), at, &mut info, size_of_val(&info)) };
+        assert_eq!(info.State, MEM_FREE, "given back whole");
+        // A small block is the heap's, as before, aligned as asked.
+        let small = XMemAllocDefault(100, 0x0800_0000);
+        assert!(!small.is_null() && small as usize % 256 == 0);
+        XMemFreeDefault(small, 0x0800_0000);
     }
 }
 
