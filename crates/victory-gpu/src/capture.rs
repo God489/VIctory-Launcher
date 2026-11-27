@@ -356,6 +356,12 @@ pub(crate) fn save_read_back(
 static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Whether dumped targets are also written as raw texels (`VICTORY_DUMP_RAW=1`).
+fn raw_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DUMP_RAW"))
+}
+
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_DUMP_TARGETS"))
@@ -461,6 +467,33 @@ fn dump_one(
                 (v.len(), v.into_iter().take(12).collect::<Vec<_>>())
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
+        }
+        // `VICTORY_DUMP_RAW=1`: the texels of integer and single-channel targets as they are
+        // (one row after another without the rows' padding, as `<name>.bin`): the pictures
+        // are scaled to show structure, and a table of indices or of 8-bit values (the
+        // title's shadow-mask table: 0 to 255 a tile's visibility, more a page's number)
+        // is read by its numbers.
+        if raw_on() {
+            let texel = match d.Format.0 {
+                // R32_UINT, R32_FLOAT, R32_SINT; R16_UINT, R16_FLOAT...; R8_UINT, R8_UNORM
+                41..=43 => 4,
+                53..=59 => 2,
+                60..=64 => 1,
+                _ => 0,
+            };
+            if texel != 0 && f.Width as usize * f.Height as usize * texel <= 32 << 20 {
+                let mut out = Vec::with_capacity(f.Width as usize * f.Height as usize * texel);
+                for y in 0..f.Height as usize {
+                    out.extend_from_slice(&rows[y * pitch..y * pitch + f.Width as usize * texel]);
+                }
+                if let Some(folder) = folder() {
+                    let name = format!(
+                        "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}.bin",
+                        d.Width, d.Height, d.Format.0
+                    );
+                    let _ = std::fs::write(folder.join(name), out);
+                }
+            }
         }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
