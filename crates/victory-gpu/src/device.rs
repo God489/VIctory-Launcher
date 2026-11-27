@@ -346,16 +346,79 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
+/// `VICTORY_NATIVE_DUMP=<folder>` (diagnostics): the first 256 calls of each
+/// of [`unknown_pipeline`]'s slots written there as `<slot>-<call>.txt`: the
+/// description's first 64 words, then every (address, size) pair among them
+/// of a size up to 1 MiB, with the bytes at the address.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn dump_native(slot: usize, call: u32, desc: usize) {
+    use std::io::Write;
+    static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(folder) = FOLDER.get_or_init(|| std::env::var_os("VICTORY_NATIVE_DUMP").map(Into::into)) else {
+        return;
+    };
+    if call > 256 {
+        return;
+    }
+    let read = |at: usize, len: usize| -> Option<Vec<u8>> {
+        let mut bytes = vec![0u8; len];
+        (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then_some(bytes)
+    };
+    let Some(head) = read(desc, 512) else { return };
+    let words: Vec<u64> = head
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let _ = std::fs::create_dir_all(folder);
+    let Ok(mut file) = std::fs::File::create(folder.join(format!("{slot:x}-{call:04}.txt"))) else {
+        return;
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let _ = writeln!(file, "desc {desc:x} {}", hex(&head));
+    for i in 1..words.len() - 1 {
+        let (at, len) = (words[i] as usize, words[i + 1] as usize);
+        if (0x10000..0x8000_0000_0000).contains(&at)
+            && (1..=1 << 20).contains(&len)
+            && let Some(bytes) = read(at, len)
+        {
+            let _ = writeln!(file, "piece {i} {at:x} {len:x} {}", hex(&bytes));
+        }
+    }
+}
+
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// object `out` names and draws with it; on failure it goes on to the next
+/// description (0x1c8: a loop over a list of them) or returns null (0x218).
+///
+/// What the descriptions hold (`VICTORY_NATIVE_DUMP`, 256 calls of each, run
+/// N0-dump): pipelines made ahead out of native programs, the title's
+/// `.d3d12PipelineCache`. Word 0 is the root signature; then pairs of an
+/// address and a size.
+/// - 0x1c8, graphics: the state (0x17c to 0x18c bytes, begins `08 d8 05 40`),
+///   the input layout with its semantic names (0x50 to 0xbc), and for each of
+///   two stages its native code in the title's GPU memory (0x140 to 0x380
+///   bytes) and that code's data (begins `02 00 00 00`, entries of 24 bytes
+///   tagged 0x40 to 0x43, the last one the shader's 16-byte hash).
+/// - 0x218, compute: 28 bytes (begins `00 cf 05 40`), 20 bytes (a hash, 3),
+///   the code, its data (begins `03 04 00 00`), two addresses and a 64-bit
+///   hash; the next description follows 12 words on.
+///
+/// The code begins with three `v_nop`s whose literals carry the shader's hash,
+/// the first two the same as in the native program of a shader container
+/// (`victory_shader::native`): for 255 of the 256 graphics descriptions and
+/// all 256 compute ones the pipeline book (`pipeline::known`) holds a pipeline
+/// the title created the ordinary way from the very shaders (script
+/// `native_vs_book.py` of that run). So with these calls failing the title
+/// makes each of them from its containers instead, as it does on a console
+/// whose cache is stale, and nothing is left out of the picture for want of
+/// them: what they would save is the title's second creation while it loads.
+/// shortcut: not implemented, for that reason. Answering `S_OK` here without
+/// making the pipeline would hand the title whatever its stack held as an
+/// object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -365,6 +428,8 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    dump_native(SLOT, calls, desc as usize);
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };

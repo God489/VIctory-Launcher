@@ -2034,6 +2034,14 @@ fn known_holes() -> bool {
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
 fn placeholder(block: usize) -> bool {
+    const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
+    allocation(block * BLOCK).is_some_and(|(_, _, kind)| kind & PLACEHOLDER_RESERVATION != 0)
+}
+
+/// The allocation `at` lies in, as Windows keeps it: its start, its bytes
+/// and what it is (`MEMORY_REGION_INFORMATION`'s bits: 1 private, 1 << 3 a
+/// view of pagefile memory, 1 << 8 a placeholder, 1 << 10 write-watched).
+pub(crate) fn allocation(at: usize) -> Option<(usize, usize, u32)> {
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2059,20 +2067,19 @@ fn placeholder(block: usize) -> bool {
     }
     // (Class 3 answers with the kind of memory in that word, not the flags.)
     const MEMORY_REGION_INFORMATION_EX: u32 = 7;
-    const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
     let mut region = Region::default();
     // SAFETY: the answer's room and its size.
     let status = unsafe {
         NtQueryVirtualMemory(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),
-            (block * BLOCK) as *const _,
+            at as *const _,
             MEMORY_REGION_INFORMATION_EX,
             (&raw mut region).cast(),
             size_of::<Region>(),
             std::ptr::null_mut(),
         )
     };
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    (status >= 0).then_some((region.allocation_base, region.region_size, region.region_type))
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or

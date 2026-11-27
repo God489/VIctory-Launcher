@@ -100,6 +100,167 @@ impl Placed {
     }
 }
 
+/// Whether a fill of upload memory that reads what a copy at its place in
+/// the same list wrote takes the bytes from that copy's own upload memory
+/// (on by default; `VICTORY_FORWARD_PLACED=0`: from title memory when the
+/// list is submitted, as before).
+///
+/// The title copies 32 bytes into its heap and binds them as a constant
+/// buffer with the next call, once in each of its big submissions. The copy
+/// is done on the card at its place in the list; the fill of the constant
+/// buffer read title memory at submission, where the copy's bytes are only
+/// if no flight in the air may write source or destination. With the
+/// skinning passes' flights over the whole heap there always is one: the
+/// fill was a read of title memory flights write, and it could not be done
+/// on the card in front of the lists either, since it stands behind the copy
+/// whose bytes it reads ([`super::card_steps`] refuses the whole submission
+/// for it, "a copy at its place in a list writes what it reads"). So the
+/// submitting thread stood until the flights had landed: 0.25 to 0.67
+/// submissions a frame, 110 to 125 ms of a 450 ms frame on an RTX 3050
+/// (runs F1-line to H2-why).
+///
+/// What the fill reads is known without title memory: the card's copy puts
+/// the bytes of the list's upload memory there ([`Placed::prepare`] gives
+/// that memory the source's bytes, in the steps' order), and nothing between
+/// the two in the list writes them ([`Forward`]). The fill takes them from
+/// that upload memory: the value the console's draw reads behind its copy,
+/// whatever is in the air.
+pub(super) fn forward() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FORWARD_PLACED") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FORWARD_PLACED").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame-rate line: fills that took their bytes from a copy
+/// at its place in their own list ([`forward`]), and their bytes; then those
+/// that took them from one in a list ahead of theirs ([`forward_across`]).
+pub(super) static FORWARDED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`forward`] for a fill in another list of the submission than the copy:
+/// the title copies 240 bytes into its heap in one list and binds them as a
+/// constant buffer in the lists behind it (run J1-forward-ab: what was left
+/// refused with the fills of the copy's own list taken care of, "same_list
+/// false"). Which list comes behind which is known when the submission is
+/// prepared: there the lists' steps are gone through in the order they are
+/// done in, and a fill that reads title memory all of which a copy at its
+/// place ahead of it wrote, with nothing written there in between, reads
+/// that copy's upload memory instead. The copy's list is prepared first and
+/// lives as long as the fill's (one flight).
+///
+/// What an earlier call made of a list is undone first: the lists beside it
+/// may be others now (a submission cut in two, [`super::card_steps::cut_for`]).
+/// Not where the submission names a list twice: its steps are done twice,
+/// and a fill ahead of the list's own copy would read, the first time, upload
+/// memory that the copy's step has not filled yet.
+pub(super) fn forward_across(runs: &[&HostList]) {
+    let mut copies = false;
+    for list in runs {
+        let mut deferred = list.deferred();
+        let deferred = &mut *deferred;
+        for (i, src) in deferred.forwarded.drain(..) {
+            if let Some(Step::Fill(_, from, _, _)) = deferred.copies.get_mut(i) {
+                *from = src;
+            }
+        }
+        copies |= deferred.copies.iter().any(|s| matches!(s, Step::Placed(p) if p.from.is_some()));
+    }
+    // (Most submissions have no such copy.)
+    if !copies || !forward() {
+        return;
+    }
+    let twice = runs.iter().enumerate().any(|(n, a)| runs[..n].iter().any(|b| std::ptr::eq(*a, *b)));
+    if twice {
+        return;
+    }
+    let mut known = Forward::default();
+    let (mut fills, mut bytes) = (0u64, 0u64);
+    for list in runs {
+        let mut deferred = list.deferred();
+        let deferred = &mut *deferred;
+        for (i, step) in deferred.copies.iter_mut().enumerate() {
+            match step {
+                Step::Placed(p) => match p.from {
+                    Some(from) => known.placed(p.dst, p.len, from),
+                    None => known.written(p.dst, p.dst + p.len),
+                },
+                Step::Copy(dst, _, len) => known.written(*dst, *dst + *len),
+                Step::GpuWrite(_, at, len) => known.written(*at, *at + *len),
+                Step::Run(_) => known.clear(),
+                Step::Fill(_, src, len, _) => {
+                    if let Some(held) = known.source(*src, *len) {
+                        deferred.forwarded.push((i, *src));
+                        *src = held;
+                        fills += 1;
+                        bytes += *len as u64;
+                    }
+                }
+                Step::Refresh(..) | Step::Host(..) | Step::Texture(_) | Step::Plane(..) => {}
+            }
+        }
+    }
+    FORWARDED[2].fetch_add(fills, Ordering::Relaxed);
+    FORWARDED[3].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Of one list's recording: the title memory that copies at their place
+/// wrote out of the list's upload memory, where nothing recorded behind them
+/// has written since. Each: from, to (title addresses), and the host address
+/// of the upload memory that holds the bytes of `from` once the list's steps
+/// have come to the copy.
+#[derive(Default)]
+pub(super) struct Forward(Vec<(usize, usize, usize)>);
+
+impl Forward {
+    /// A copy at its place writes `len` bytes at `dst` out of upload memory
+    /// at `from`.
+    pub(super) fn placed(&mut self, dst: usize, len: usize, from: usize) {
+        self.written(dst, dst + len);
+        if len > 0 {
+            self.0.push((dst, dst + len, from));
+        }
+    }
+
+    /// Something recorded now writes `[from, to)`, or may (a buffer copy, a
+    /// shader, a copy at its place out of a host copy): what is known of
+    /// those bytes is not any more; the rest of a copy's bytes stay known.
+    pub(super) fn written(&mut self, from: usize, to: usize) {
+        if from >= to || !self.0.iter().any(|&(a, b, _)| a < to && from < b) {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.0.len() + 1);
+        for &(a, b, at) in &self.0 {
+            if b <= from || to <= a {
+                kept.push((a, b, at));
+                continue;
+            }
+            if a < from {
+                kept.push((a, from, at));
+            }
+            if to < b {
+                kept.push((to, b, at + (to - a)));
+            }
+        }
+        self.0 = kept;
+    }
+
+    /// A step that may write title memory anywhere was recorded.
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The host address of upload memory that holds `[src, src + len)` as
+    /// the copies at their place leave it, if one of them wrote all of it.
+    pub(super) fn source(&self, src: usize, len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        self.0.iter().find(|&&(a, b, _)| a <= src && src + len <= b).map(|&(a, _, at)| at + (src - a))
+    }
+}
+
 /// Whether a copy waits for flights before its submission is prepared: not;
 /// yes, as it takes a source on the CPU that they may write; or only if
 /// another step of the submission reads its destination on the CPU.
@@ -286,15 +447,17 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        let from = scratch.map(|s| s.2 as usize);
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Placed(Placed {
-            dst,
-            src,
-            len,
-            shadow: to,
-            from: scratch.map(|s| s.2 as usize),
-        }));
+        deferred.copies.push(Step::Placed(Placed { dst, src, len, shadow: to, from }));
         deferred.title_written();
+        // What a fill behind it reads of these bytes ([`forward`]): out of
+        // upload memory the CPU has them; out of a host copy only the card.
+        match from {
+            Some(from) => deferred.forward.placed(dst, len, from),
+            None => deferred.forward.written(dst, dst + len),
+        }
+        drop(deferred);
         self.changed_something();
         true
     }
@@ -332,6 +495,204 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    /// What a copy at its place wrote out of upload memory is known until
+    /// something recorded behind it writes there, byte for byte: a read
+    /// wholly inside what is known takes the upload memory, any other does
+    /// not.
+    #[test]
+    fn what_a_copy_at_its_place_wrote_is_known_until_something_writes_there() {
+        let mut f = super::Forward::default();
+        assert_eq!(f.source(0x1000, 32), None);
+        f.placed(0x1000, 32, 0x9000);
+        assert_eq!(f.source(0x1000, 32), Some(0x9000));
+        assert_eq!(f.source(0x1008, 16), Some(0x9008), "a part of it");
+        assert_eq!(f.source(0x1000, 0), None, "nothing is read");
+        assert_eq!(f.source(0x0ff8, 16), None, "bytes ahead of the copy's are title memory's");
+        assert_eq!(f.source(0x1010, 32), None, "bytes behind the copy's too");
+        // Writes beside it change nothing; one inside leaves what lies around it.
+        f.written(0x0f00, 0x1000);
+        f.written(0x1020, 0x2000);
+        f.written(0x1008, 0x1008);
+        assert_eq!(f.source(0x1000, 32), Some(0x9000));
+        f.written(0x1008, 0x1010);
+        assert_eq!(f.source(0x1000, 32), None);
+        assert_eq!(f.source(0x1000, 8), Some(0x9000));
+        assert_eq!(f.source(0x1010, 16), Some(0x9010));
+        assert_eq!(f.source(0x1008, 8), None);
+        // A later copy over a part of it is what stands there.
+        f.placed(0x1004, 16, 0x7000);
+        assert_eq!(f.source(0x1004, 16), Some(0x7000));
+        assert_eq!(f.source(0x1000, 4), Some(0x9000));
+        assert_eq!(f.source(0x1014, 12), Some(0x9014));
+        assert_eq!(f.source(0x1000, 8), None, "bytes of two copies");
+        // A write over all of them, and a step that may write anywhere.
+        f.written(0, usize::MAX);
+        assert_eq!(f.source(0x1004, 16), None);
+        f.placed(0x1000, 32, 0x9000);
+        f.clear();
+        assert_eq!(f.source(0x1000, 32), None);
+    }
+
+    /// The title's pattern (runs F1-line to H2-why): a copy of 32 bytes into
+    /// its heap, done at its place in the list, and with the next call a
+    /// constant buffer of those bytes. With a flight in the air that may
+    /// write the destination, the fill is not a read of title memory that
+    /// waits for the flight (it was: `blocked_by` said so, and the steps on
+    /// the card were refused for it), and it takes the bytes the card's copy
+    /// puts there although title memory is left to the landing. A fill beside
+    /// the copy's bytes, and one behind a shader's write of them, read title
+    /// memory as before.
+    #[test]
+    fn a_fill_behind_a_copy_at_its_place_takes_the_copys_bytes() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(host) = super::host() else {
+            return;
+        };
+        if !super::on() {
+            return;
+        }
+        const LEN: usize = 1 << 16;
+        const D: usize = 0x4000;
+        // SAFETY (all blocks): memory of the test's own, never freed; the
+        // lists' upload memory of the sizes asked for.
+        let (title, source) = unsafe {
+            let title = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) as usize;
+            let source = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert!(title != 0 && source != 0);
+            std::ptr::write_bytes((title + D) as *mut u8, 0x11, 64);
+            std::ptr::write_bytes(source as *mut u8, 0xa5, 32);
+            (title, source)
+        };
+        crate::shadow::register(0x70_1ace, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, 64).expect("a host copy");
+        // A fill of `len` bytes of title memory at `at`: its upload memory,
+        // and where its bytes come from.
+        let fill = |list: &super::HostList, at: usize, len: usize| {
+            let (_, to) = list.scratch(len as u64).unwrap();
+            list.defer_fill(to, (title + at) as *const u8, len);
+            let steps = list.deferred();
+            let Some(&super::Step::Fill(dst, src, n, _)) = steps.copies.last() else {
+                panic!("a fill was recorded");
+            };
+            assert_eq!((dst, n), (to as usize, len));
+            (to as usize, src)
+        };
+        // The upload memory the list's copy at its place copies from.
+        let held = |list: &super::HostList| {
+            let steps = list.deferred();
+            let from = steps.copies.iter().find_map(|s| if let super::Step::Placed(p) = s { p.from } else { None });
+            from.expect("the copy is out of the list's upload memory")
+        };
+        // A flight in the air may write the destination.
+        let air = [(title + D, title + D + 32)];
+        let list = host.new_list().unwrap();
+        assert!(list.place_copy(title + D, source, 32), "done at its place");
+        let (whole, whole_src) = fill(&list, D, 32);
+        let (_, part_src) = fill(&list, D + 8, 16);
+        assert_eq!(whole_src, held(&list), "the copy's upload memory, not title memory");
+        assert_eq!(part_src, held(&list) + 8);
+        assert_eq!(super::blocked_by(&air, &[&list], false), None, "nothing of the list waits for the flight");
+        // What the submission does for the two steps, in their order.
+        {
+            let steps = list.deferred();
+            let placed = steps.copies.iter().find_map(|s| if let super::Step::Placed(p) = s { Some(p) } else { None }).unwrap();
+            assert!(matches!(placed.waits(&air), super::Waits::ForReaders));
+            assert!(placed.prepare(false).is_none(), "title memory is the landing's");
+        }
+        super::copy_mapped(whole as *mut u8, whole_src as *const u8, 32, false);
+        let read = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        assert_eq!(read(whole, 32), &[0xa5; 32], "the bytes the card's copy puts there");
+        assert_eq!(read(title + D, 32), &[0x11; 32], "title memory under the flight's writes is left alone");
+        // A fill that reads more than the copy wrote reads title memory, and
+        // waits for the flight, as before.
+        let (_, beside_src) = fill(&list, D + 16, 32);
+        assert_eq!(beside_src, title + D + 16);
+        assert_eq!(super::blocked_by(&air, &[&list], false), Some(super::WHY_READ));
+        // Behind a shader's write of the bytes they are the shader's.
+        let other = host.new_list().unwrap();
+        assert!(other.place_copy(title + D, source, 32));
+        shadow.gpu_writes(&other, (title + D + 4) as u64, 8);
+        assert_eq!(fill(&other, D, 32).1, title + D);
+        assert_eq!(fill(&other, D, 4).1, held(&other), "what lies ahead of the shader's bytes is still the copy's");
+        assert_eq!(super::blocked_by(&air, &[&other], false), Some(super::WHY_READ));
+    }
+
+    /// The copy in one list of a submission, the constant buffer of its bytes
+    /// in the lists behind it (run J1-forward-ab): the fill takes the copy's
+    /// upload memory once the submission's order is known, and reads title
+    /// memory again when its list is submitted without the copy's, or behind
+    /// a list whose shaders write the bytes. A list named twice is left alone.
+    #[test]
+    fn a_fill_takes_the_bytes_of_a_copy_at_its_place_in_a_list_ahead() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(host) = super::host() else {
+            return;
+        };
+        if !super::on() {
+            return;
+        }
+        const LEN: usize = 1 << 16;
+        const D: usize = 0x8000;
+        // SAFETY (all blocks): memory of the test's own, never freed; the
+        // lists' upload memory of the sizes asked for.
+        let (title, source) = unsafe {
+            let title = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) as usize;
+            let source = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert!(title != 0 && source != 0);
+            std::ptr::write_bytes((title + D) as *mut u8, 0x22, 240);
+            std::ptr::write_bytes(source as *mut u8, 0x5a, 240);
+            (title, source)
+        };
+        crate::shadow::register(0x70_1acf, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, 64).expect("a host copy");
+        let fill_src = |list: &super::HostList| {
+            let steps = list.deferred();
+            steps.copies.iter().rev().find_map(|s| if let &super::Step::Fill(_, src, ..) = s { Some(src) } else { None }).unwrap()
+        };
+        let air = [(title + D, title + D + 240)];
+        let copies = host.new_list().unwrap();
+        assert!(copies.place_copy(title + D, source, 240), "done at its place");
+        let held = {
+            let steps = copies.deferred();
+            steps.copies.iter().find_map(|s| if let super::Step::Placed(p) = s { p.from } else { None }).unwrap()
+        };
+        let draws = host.new_list().unwrap();
+        let (_, to) = draws.scratch(240).unwrap();
+        draws.defer_fill(to, (title + D) as *const u8, 240);
+        assert_eq!(fill_src(&draws), title + D, "which list is ahead is not known while it is recorded");
+        assert_eq!(super::blocked_by(&air, &[&copies, &draws], false), Some(super::WHY_READ), "as it was: it waits for the flight");
+        // The submission: the copy's list, then the fill's.
+        super::forward_across(&[&copies, &draws]);
+        assert_eq!(fill_src(&draws), held, "the copy's upload memory");
+        assert_eq!(super::blocked_by(&air, &[&copies, &draws], false), None, "nothing waits for the flight");
+        {
+            let steps = copies.deferred();
+            let placed = steps.copies.iter().find_map(|s| if let super::Step::Placed(p) = s { Some(p) } else { None }).unwrap();
+            assert!(placed.prepare(false).is_none(), "title memory is the landing's");
+        }
+        super::copy_mapped(to, fill_src(&draws) as *const u8, 240, false);
+        let read = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        assert_eq!(read(to as usize, 240), &[0x5a; 240], "the bytes the card's copy puts there");
+        assert_eq!(read(title + D, 240), &[0x22; 240]);
+        // Again, and the other way round, and alone: as the order says.
+        super::forward_across(&[&copies, &draws]);
+        assert_eq!(fill_src(&draws), held);
+        super::forward_across(&[&draws, &copies]);
+        assert_eq!(fill_src(&draws), title + D, "the fill is ahead of the copy");
+        super::forward_across(&[&copies, &draws]);
+        super::forward_across(&[&draws]);
+        assert_eq!(fill_src(&draws), title + D, "without the copy's list");
+        // A list named twice; and a list between them whose shaders write the bytes.
+        super::forward_across(&[&copies, &draws, &copies]);
+        assert_eq!(fill_src(&draws), title + D);
+        let writes = host.new_list().unwrap();
+        shadow.gpu_writes(&writes, (title + D + 100) as u64, 4);
+        super::forward_across(&[&copies, &writes, &draws]);
+        assert_eq!(fill_src(&draws), title + D, "a shader of a list between them writes some of it");
+        super::forward_across(&[&writes, &copies, &draws]);
+        assert_eq!(fill_src(&draws), held, "that list is ahead of the copy");
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

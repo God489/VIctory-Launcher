@@ -2573,6 +2573,14 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// What copies at their place wrote out of the list's upload memory and
+    /// nothing has written since: a fill of it takes the bytes from there
+    /// ([`place::forward`]).
+    forward: place::Forward,
+    /// The fills of `copies` (by place) that a submission pointed at the
+    /// upload memory of a copy at its place in another of its lists, and the
+    /// title memory each reads ([`place::forward_across`]).
+    forwarded: Vec<(usize, usize)>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// (fxceless 19a45d1) The last card-written source copied into each
@@ -5547,6 +5555,9 @@ impl Host {
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            // (As the submission will see them: [`Host::submit`] does it again
+            // for the lists it is given.)
+            place::forward_across(&runs);
             card_steps::cut_for(&runs)
         } {
             match split(lists, order, cut) {
@@ -5878,6 +5889,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: steps given to the card");
+        // Fills that read what a copy at its place in a list ahead of theirs
+        // wrote take that copy's bytes: before anything asks what the lists
+        // read of title memory.
+        place::forward_across(runs);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -7270,6 +7285,7 @@ impl HostList {
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
         // step.
+        deferred.forward.written(dst as usize, dst as usize + len);
         if let Some(Step::Copy(d, s, n)) = deferred.copies.last_mut()
             && continues((*d, *s, *n), (dst as usize, src as usize, len))
         {
@@ -7286,12 +7302,26 @@ impl HostList {
         self.changed_something();
     }
 
+    /// Where the fill of `len` bytes of title memory at `src` takes them
+    /// from: `src`, or the list's upload memory if a copy at its place in
+    /// this list wrote them and nothing has since ([`place::forward`]).
+    fn fill_source(deferred: &Deferred, src: usize, len: usize) -> usize {
+        match deferred.forward.source(src, len) {
+            Some(held) if place::forward() => {
+                place::FORWARDED[0].fetch_add(1, Ordering::Relaxed);
+                place::FORWARDED[1].fetch_add(len as u64, Ordering::Relaxed);
+                held
+            }
+            _ => src,
+        }
+    }
+
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, None));
+        let mut deferred = self.deferred();
+        let src = Self::fill_source(&deferred, src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src, len, None));
     }
 
     /// The host address of `len` bytes of scratch memory that hold the title
@@ -7312,16 +7342,18 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+        let mut deferred = self.deferred();
+        let src = Self::fill_source(&deferred, src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
-        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+        let mut deferred = self.deferred();
+        let src = Self::fill_source(&deferred, src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src, len, to));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -7354,6 +7386,8 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        // (Every time: declared once, a range is a step once.)
+        deferred.forward.written(address, address + len);
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
@@ -7700,6 +7734,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
+        deferred.forward.clear();
         drop(deferred);
         self.changed_something();
     }

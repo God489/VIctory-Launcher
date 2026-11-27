@@ -2282,6 +2282,45 @@ pub(crate) fn targets_census() -> [u64; 12] {
     c
 }
 
+/// For the memory line: the host copies of textures the title fills that
+/// the sweep ([`let_go_idle`]) may take, count and bytes, by who keeps them:
+/// all of them; of them, those nothing used for 5 s and for 30 s; of those,
+/// the ones a descriptor slot alone keeps (no list holds them; the sweep
+/// leaves them, a slot keeps what it views).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn pinned_census() -> [u64; 10] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut c = [0u64; 10];
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            continue;
+        };
+        if !host.filled || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let mut add = |i: usize| {
+            c[i] += 1;
+            c[i + 1] += host.bytes;
+        };
+        add(0);
+        let used = r.host.used.load(Relaxed);
+        let by_slot = std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) > 1;
+        for (i, ms, frames) in [(2, 5_000, 4), (4, 30_000, 60)] {
+            if crate::host::long_ago(used, ms, frames) {
+                add(i);
+                if by_slot {
+                    add(i + 4);
+                }
+            }
+        }
+    }
+    c
+}
+
 /// For the memory line: title textures with a host copy the host renders
 /// to or writes and those copies' bytes (twins included); title textures
 /// without a host copy and the bytes of title memory they are; host copies

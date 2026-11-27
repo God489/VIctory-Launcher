@@ -880,6 +880,21 @@ fn log_memory() {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
     }
+    let pinned = crate::resource::pinned_census();
+    tracing::info!(
+        "host copies of textures the title fills: {} alive {:.0} MB; nothing used {} of them for 5 s ({:.0} MB), \
+         {} for 30 s ({:.0} MB); a descriptor slot alone keeps {} of those idle 5 s ({:.0} MB) and {} of those idle 30 s ({:.0} MB)",
+        pinned[0],
+        mb(pinned[1]),
+        pinned[2],
+        mb(pinned[3]),
+        pinned[4],
+        mb(pinned[5]),
+        pinned[6],
+        mb(pinned[7]),
+        pinned[8],
+        mb(pinned[9]),
+    );
     let targets = crate::resource::targets_census();
     tracing::info!(
         "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",

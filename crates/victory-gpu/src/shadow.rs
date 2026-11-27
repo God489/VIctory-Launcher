@@ -4011,6 +4011,43 @@ impl Shadow {
         same
     }
 
+    /// Diagnostics: the copy's title memory could not be asked about (neither
+    /// the kernel's write watch nor the guards took `[from, to)`), so from now
+    /// on it is copied whole at every refresh and flights that write it are
+    /// waited for: what Windows says of the range, for the first sixteen.
+    #[cfg(feature = "diagnostics")]
+    fn said_unwatched(&self, from: usize, to: usize) {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) >= 16 {
+            return;
+        }
+        let mut regions = Vec::new();
+        let mut at = from;
+        while at < to && regions.len() < 12 {
+            // SAFETY: a query of our own address space into `info`.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 || info.RegionSize == 0 {
+                break;
+            }
+            regions.push(format!(
+                "{:#x}+{:#x} of the allocation at {:#x} (protect {:#x} at first): state {:#x} protect {:#x} type {:#x}",
+                info.BaseAddress as usize, info.RegionSize, info.AllocationBase as usize, info.AllocationProtect, info.State, info.Protect, info.Type
+            ));
+            at = info.BaseAddress as usize + info.RegionSize;
+        }
+        let allocation = crate::watch::allocation(from)
+            .map(|(base, bytes, kind)| format!("{base:#x}+{bytes:#x} of kind {kind:#x} (1 private, 0x8 a view, 0x100 a placeholder, 0x400 write-watched)"));
+        tracing::info!(
+            copy = format_args!("{:#x}+{:#x}", self.start, self.len),
+            asked = format_args!("{from:#x}..{to:#x}"),
+            window = self.window,
+            allocation = ?allocation,
+            regions = ?regions,
+            "a host copy's title memory is not watched from now on: copied whole at each refresh, and flights that write it are waited for"
+        );
+    }
+
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
@@ -4037,6 +4074,8 @@ impl Shadow {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            self.said_unwatched(from, to);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -5312,22 +5351,36 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
-/// unless `VICTORY_WINDOW_KB` names a smaller power of two (64 at least).
+/// The grid the windows of asks with a length are cut on, in bytes:
+/// `VICTORY_WINDOW_KB`, a power of two from 64 to 4096; without it 4 MiB, or
+/// 256 KiB where the PC's memory shared with the card is short
+/// ([`shared_memory_short`]).
 /// A window is the PC's memory, all of it, however little of it is read:
 /// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
 /// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
 /// window ends nearer to what is read. An ask without a length keeps the
-/// 4 MiB grid whatever is set: a root view reads from its address to its
-/// window's end, and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+/// 4 MiB grid whatever is set ([`tails`] cuts it at its other end): a root
+/// view reads from its address to its window's end, and mesh streams bound
+/// that way reach megabytes.
+///
+/// Measured on an RTX 3050 (8 GB) with 16 GB of RAM, the dorm, with
+/// [`tails`] (run M1-window-fit against runs F2-line, J1-forward-ab and
+/// K1-forward-ab): 4,344 windows of 2,217 MB (1,418 MB of them ever copied)
+/// instead of 757 to 960 windows of 3,120 to 4,032 MB (2,140 to 2,479 MB
+/// ever copied); the PC's memory shared with the card at 5,750 MB at most
+/// instead of 6,400 to 7,280 of its 7,405 MB budget, where K1 ended in the
+/// driver; the picture and the frame time as they were.
+/// shortcut: where that memory is not short the default stays 4 MiB: the
+/// same memory asked for with different ranges then lies in more than one
+/// window, and no run has shown what that costs there.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+        let kb = kb.or_else(|| shared_memory_short(shared_budget()).then_some(256));
+        let bytes = grid(kb);
+        tracing::info!(kb = bytes >> 10, tails = tails(), "windows of title memory outside buffers: their grid");
+        bytes
     })
 }
 
@@ -5356,16 +5409,22 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// window is the cell's tail from the ask's step on ([`TAIL_STEP`]); an ask
 /// lower in the cell later makes a longer tail, which every ask from then
 /// on takes, and the shorter one goes when nothing holds it any more.
-/// shortcut: off unless `VICTORY_WINDOW_TAILS=1`. A longer tail is another
-/// host buffer than the shorter one: what was bound to the shorter stays
-/// right only because every list brings up to date the copy it bound
-/// (`draw.rs` keeps a root view's copy with its slot). It pays only
-/// together with `VICTORY_WINDOW_KB` below 4096: on the 4 MiB grid an ask
-/// with a length in the same cell makes the whole cell's window, and the
-/// tail is that.
+/// `VICTORY_WINDOW_TAILS=1` or `0`; without it on where the PC's memory
+/// shared with the card is short ([`shared_memory_short`], with the grid of
+/// 256 KiB there: [`window`] has what the two gave together), else off.
+/// shortcut: a longer tail is another host buffer than the shorter one:
+/// what was bound to the shorter stays right only because every list brings
+/// up to date the copy it bound (`draw.rs` keeps a root view's copy with its
+/// slot). It pays only together with `VICTORY_WINDOW_KB` below 4096: on the
+/// 4 MiB grid an ask with a length in the same cell makes the whole cell's
+/// window, and the tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_WINDOW_TAILS").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some(_) => false,
+        None => shared_memory_short(shared_budget()),
+    })
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
@@ -5513,7 +5572,7 @@ fn root_window_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let asked = std::env::var("VICTORY_ROOT_WINDOW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let shared_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[_, _, budget, _]| budget);
+        let shared_budget = shared_budget();
         let mb = asked.unwrap_or_else(|| root_window_default_mb(shared_budget));
         tracing::info!(mb, shared_budget_mb = shared_budget.map(|b| b >> 20), "root views' windows reach at most");
         (mb.clamp(4, 256) << 20) / WINDOW * WINDOW
@@ -5530,7 +5589,22 @@ fn root_window_most() -> u64 {
 /// the build before the reach went to 6,879 MB and ran on. Unknown (no
 /// host, as in tests): 32.
 fn root_window_default_mb(shared_budget: Option<u64>) -> u64 {
-    if shared_budget.is_some_and(|b| b < 12 << 30) { 4 } else { 32 }
+    if shared_memory_short(shared_budget) { 4 } else { 32 }
+}
+
+/// Whether the PC's memory shared with the card is short: the system's
+/// budget for it is known and under 12 GiB (a PC with less than some 24 GB
+/// of RAM). The host copies of title memory live there, the windows outside
+/// buffers above all, and with 16 GB of RAM it is the memory a run ends on
+/// (budget 7,405 MB; [`root_window_default_mb`]).
+fn shared_memory_short(shared_budget: Option<u64>) -> bool {
+    shared_budget.is_some_and(|b| b < 12 << 30)
+}
+
+/// The system's budget for the PC's memory shared with the card, if there is
+/// a host and it says.
+fn shared_budget() -> Option<u64> {
+    crate::host::host().and_then(|h| h.video_memory()).map(|[_, _, budget, _]| budget)
 }
 
 /// The window of an ask without a length at `[address, end)`: its 4 MiB
@@ -5745,13 +5819,135 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     Some(shadow)
 }
 
-/// Copies of single buffer views' own bytes ([`exact`]), by (start,
-/// bytes), each with the asking that last took it; and the askings so far.
-#[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+/// Copies of single buffer views' own bytes ([`exact`]).
+struct Exact {
+    /// The askings so far.
+    tick: u64,
+    /// The copies by (start, bytes), each with the asking that last took it.
+    map: BTreeMap<(u64, u64), (Arc<Shadow>, u64)>,
+    /// How many copies there are when the idle ones are looked for next
+    /// ([`view_spares`]).
+    look_at: usize,
+    /// The buffers of copies that went, by their bytes, for the next copies
+    /// of that size, and the bytes of all of them.
+    spare: BTreeMap<u64, Vec<Spare>>,
+    spare_bytes: u64,
+}
 
-/// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// A buffer nothing uses, and where the CPU has its bytes.
+struct Spare(ID3D12Resource, usize);
+
+// SAFETY: D3D12 objects are free-threaded, and a spare buffer is nobody's
+// until it is taken out again.
+unsafe impl Send for Spare {}
+
+static EXACT: Mutex<Exact> =
+    Mutex::new(Exact { tick: 0, map: BTreeMap::new(), look_at: 0, spare: BTreeMap::new(), spare_bytes: 0 });
+
+/// Since the last frame line: askings for such copies, copies made, and of
+/// those the ones that took a spare buffer.
+static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether the buffer of a view's copy that went is kept for the next such
+/// copy, a new buffer is made with the table of copies free, and the idle
+/// copies are looked for once per [`Exact::MANY`] new ones (on by default;
+/// `VICTORY_VIEW_SPARES=0`: a new buffer for every copy, made with the
+/// table held, and the idle ones looked for at every copy made, as before).
+///
+/// The title places such views at ring positions of its heap that change
+/// every frame: 2,338 askings and 531 copies made a frame, 3,890 kept (an RTX
+/// 3050, the dorm; run J1-forward-ab). Each copy made was a new host buffer
+/// (its memory asked of the system, waited for until mapped: 0.19 ms on
+/// average, a second at worst, with the PC's memory full) after a look at
+/// every copy kept for idle ones, two calls into the host for each; all of
+/// it holding the one lock every asking takes. The eight threads that
+/// translate the title's lists stood in line there: 90 to 100 ms a frame
+/// each, 260 ms at the longest, and behind them those waiting for the heap
+/// they held (timeline run T1-timeline: "WaitOnAddress at shadow::exact <
+/// descriptor::host::view_home", "HostHeap::mirror").
+///
+/// A copy goes when no list holds it and no slot shows its buffer: nothing
+/// on the card reads or writes the buffer any more, and it is the next
+/// copy's as it is, zeroed as a new one is.
+fn view_spares() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_VIEW_SPARES") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_SPARES").is_none_or(|v| v != "0"))
+}
+
+impl Exact {
+    /// Copies kept before the idle ones are looked for, and how many more
+    /// are made before they are looked for again.
+    const MANY: usize = 256;
+    /// The askings an idle one stays for.
+    const LATELY: u64 = 512;
+    /// The most bytes of spare buffers kept (more are given back to the
+    /// host, as all were).
+    const SPARE_MOST: u64 = 64 << 20;
+    /// What a host buffer takes of memory however few its bytes: a spare
+    /// one of this size serves every view up to it.
+    const GRANULE: u64 = 64 << 10;
+
+    /// The copies no list holds, whose buffer no slot shows, not asked for
+    /// lately, go; with `spares` their buffers are kept ([`Exact::keep`]).
+    fn let_go_idle(&mut self, now: u64, spares: bool) {
+        let mut gone: Vec<Arc<Shadow>> = Vec::new();
+        self.map.retain(|_, (shadow, used)| {
+            let held =
+                Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + Self::LATELY > now;
+            if !held && spares {
+                gone.push(shadow.clone());
+            }
+            held
+        });
+        for shadow in gone {
+            // The table's was the last: ours alone now.
+            let Ok(shadow) = Arc::try_unwrap(shadow) else {
+                continue;
+            };
+            // (One made without spares, a view's bytes wide, takes as much
+            // of the host's memory and serves no other size: not kept.)
+            let size = shadow.width();
+            if size.is_multiple_of(Self::GRANULE) {
+                self.keep(Spare(shadow.buffer.clone(), shadow.data as usize), size);
+            }
+        }
+    }
+
+    /// A buffer of `size` bytes that nothing uses is kept for the next copy
+    /// of that size, while there is room for it.
+    fn keep(&mut self, spare: Spare, size: u64) {
+        if self.spare_bytes + size <= Self::SPARE_MOST {
+            self.spare_bytes += size;
+            self.spare.entry(size).or_default().push(spare);
+        }
+    }
+
+    /// A spare buffer of `size` bytes, if there is one.
+    fn take(&mut self, size: u64) -> Option<Spare> {
+        let spare = self.spare.get_mut(&size)?.pop()?;
+        self.spare_bytes -= size;
+        Some(spare)
+    }
+}
+
+/// The bytes of the host buffer a copy of a view's `len` bytes is made in:
+/// with `spares` what such a buffer takes of the host's memory in any case
+/// ([`Exact::GRANULE`]), so that the buffer of a copy that went serves the
+/// next one whatever its view's size; without, the view's bytes on the 256 a
+/// constant view is counted in.
+fn exact_width(len: u64, spares: bool) -> u64 {
+    len.next_multiple_of(if spares { Exact::GRANULE } else { 256 })
+}
+
+/// The bytes of the host buffer of a view's copy made now ([`exact`]).
+#[cfg(test)]
+pub(crate) fn exact_width_now(len: u64) -> u64 {
+    exact_width(len, view_spares())
+}
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -5768,40 +5964,59 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// refreshes the copy its view's slot shows, `buffer_copy`). Kept by
 /// (start, bytes) for as long as a list or a slot holds it; of the others,
 /// those not asked for lately go once there are many (ring positions
-/// change every frame).
+/// change every frame), and their buffers serve the next ones
+/// ([`view_spares`]).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+    let spares = view_spares();
+    let size = exact_width(len, spares);
+    let mut table = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    table.tick += 1;
+    let now = table.tick;
+    if let Some((shadow, used)) = table.map.get_mut(&(address, len)) {
         *used = now;
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
+    if table.map.len() >= if spares { table.look_at.max(Exact::MANY) } else { Exact::MANY } {
+        table.let_go_idle(now, spares);
+        table.look_at = table.map.len() + Exact::MANY;
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let spare = if spares { table.take(size) } else { None };
+    // With spares the buffer is made ready with the table free: every other
+    // asking goes on meanwhile.
+    let mut held = Some(table);
+    if spares {
+        held = None;
+    }
+    let (buffer, data) = match spare {
+        Some(Spare(buffer, data)) => {
+            // SAFETY: the buffer's own mapping, `size` bytes, nobody else's.
+            unsafe { std::ptr::write_bytes(data as *mut u8, 0, size as usize) };
+            EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            (buffer, data as *mut u8)
+        }
+        None => host()?.shared_buffer(size)?,
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut table = held.unwrap_or_else(|| EXACT.lock().unwrap_or_else(|e| e.into_inner()));
+    let table = &mut *table;
+    if let Some((shadow, used)) = table.map.get_mut(&(address, len)) {
+        // Another thread made the same copy meanwhile: that one is it.
+        *used = table.tick;
+        let shadow = shadow.clone();
+        table.keep(Spare(buffer, data as usize), size);
+        return Some(shadow);
+    }
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
+    table.map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
@@ -5814,17 +6029,73 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, spared] = [0, 1, 2].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let (kept, spare, spare_bytes) = {
+        let table = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        (table.map.len(), table.spare.values().map(Vec::len).sum::<usize>(), table.spare_bytes)
+    };
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {:.1} of them in the buffer of a copy that \
+         went (VICTORY_VIEW_SPARES), {kept} kept, {spare} spare buffers {} KiB",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        spared as f64 / frames,
+        spare_bytes >> 10
     );
+}
+
+#[cfg(test)]
+mod view_spare_tests {
+    /// The title's views at ring positions that change every frame: the
+    /// copies of the positions left go once nothing holds them and they were
+    /// not asked for lately, and the copies made next are in their host
+    /// buffers, which hold zeros as new ones do (`VICTORY_VIEW_SPARES=0`: every
+    /// copy has a buffer made for it, as before, and this fails).
+    #[test]
+    fn a_views_copy_is_made_in_the_buffer_of_one_that_went() {
+        use std::collections::HashSet;
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() {
+            return;
+        }
+        // SAFETY (all blocks): memory of the test's own, never freed, and the
+        // copies' own mappings, within the bytes asked for.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), 16 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(title, 0);
+        let asked = |at: u64, len: u64| super::exact(title + at, len).expect("a copy of the view's bytes");
+        // This frame's positions: their copies' buffers, written full.
+        let mut left: HashSet<usize> = HashSet::new();
+        for i in 0..8u64 {
+            let copy = asked(i << 12, 512);
+            unsafe { std::ptr::write_bytes(copy.data, 0xff, 512) };
+            left.insert(copy.buffer.as_raw() as usize);
+        }
+        assert_eq!(left.len(), 8);
+        // Views that stay (held, as a list or a slot holds them), and askings
+        // enough for the first ones to be idle.
+        let stay: Vec<_> = (0..300u64).map(|i| asked((1 << 20) + (i << 12), 256)).collect();
+        for _ in 0..600 {
+            asked(1 << 20, 256);
+        }
+        // The positions of later frames: until the idle ones are looked for,
+        // new buffers; from then on those of the copies that went.
+        let later: Vec<_> = (0..400u64).map(|i| asked((4 << 20) + (i << 12), 300)).collect();
+        let again: Vec<_> = later.iter().filter(|copy| left.contains(&(copy.buffer.as_raw() as usize))).collect();
+        assert_eq!(again.len(), 8, "each buffer of a copy that went holds a new copy");
+        for copy in again {
+            let bytes = unsafe { std::slice::from_raw_parts(copy.data, 300) };
+            assert!(bytes.iter().all(|&b| b == 0), "zeroed, as a new buffer is");
+            assert_eq!(copy.span().1, 300);
+        }
+        // No two copies in one buffer.
+        let all: HashSet<usize> = stay.iter().chain(&later).map(|copy| copy.buffer.as_raw() as usize).collect();
+        assert_eq!(all.len(), stay.len() + later.len());
+    }
 }
 
 #[cfg(test)]

@@ -85,22 +85,29 @@ pub(super) fn stage() -> u32 {
 
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
 /// what is done on the card in front of the lists if that stands behind it in
-/// them (`VICTORY_PLACED_ORDER=1`; off: wherever it stands), and a
-/// submission where it does is cut behind the copy's list ([`cut_for`]). Off:
-/// the case did not come up once in runs submit-1 to submit-3, so it has only
-/// its tests behind it.
+/// them (on by default; `VICTORY_PLACED_ORDER=0`: wherever it stands, as
+/// before), and a submission where it does is cut behind the copy's list
+/// ([`cut_for`]).
 ///
 /// The fills of constant buffers read the title's ring (7,500 a frame in the
 /// opening), and one copy of a few hundred bytes a frame writes into it at its
 /// place in a list. The whole submission was refused for it, and stood 40 to
 /// 60 ms until the flights had landed (run n19).
+///
+/// It was off: the case had not come up in runs submit-1 to submit-3. It
+/// comes up in every frame of the dorm on an RTX 3050: a fill of 544 bytes
+/// ahead of the copy that writes them. With the fills behind a copy taking
+/// the copy's own bytes ([`place::forward`]) and this, 0.03 submissions a
+/// frame are refused for a copy at its place instead of 0.44 (run
+/// L1-forward-order-ab, the four ways turn about in one run: neither 0.44,
+/// the fills alone 0.27, this alone 0.35, both 0.03).
 fn placed_order() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PLACED_ORDER") {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_ORDER").is_none_or(|v| v != "0"))
 }
 
 /// Why [`plan`] refuses for [`place`].
@@ -488,6 +495,56 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     (place(reader)? >= cut).then_some(cut)
 }
 
+/// Diagnostics: what a refusal for a copy at its place ([`BEHIND_PLACED`])
+/// stood on: the copy, and the first step behind it that is in its way
+/// (`behind`, as [`plan`] found it) or, without one, the first copy or fill
+/// that touches its bytes; whether that step stands ahead of the copy,
+/// whether it reads nothing but what the copy wrote, and whether one list
+/// holds both. The first eight of each kind are said.
+#[cfg(feature = "diagnostics")]
+fn said_behind(does: &[Does], steps: &[(usize, usize)], behind: Option<(usize, usize)>, lists: usize) {
+    static SAID: [std::sync::atomic::AtomicU32; 9] = [const { std::sync::atomic::AtomicU32::new(0) }; 9];
+    let pair = behind.or_else(|| {
+        does.iter().enumerate().find_map(|(p, d)| {
+            let Does::Placed { dst, src, len } = *d else {
+                return None;
+            };
+            let (to, from) = ((dst, dst + len), (src, src + len));
+            let touches = |i: usize| {
+                i != p && reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+            };
+            (0..does.len()).find(|&i| touches(i)).map(|i| (p, i))
+        })
+    });
+    let Some((p, i)) = pair else {
+        if SAID[8].fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::info!(lists, steps = does.len(), "steps on the card refused for a copy at its place in a list: no step found in its way");
+        }
+        return;
+    };
+    let Does::Placed { dst, len, .. } = does[p] else {
+        return;
+    };
+    let inside = reads_writes(&does[i]).is_some_and(|(r, w)| w.0 >= w.1 && dst <= r.0 && r.1 <= dst + len);
+    let (ahead, same_list) = (i < p, steps[p].0 == steps[i].0);
+    let kind = usize::from(inside) | usize::from(same_list) << 1 | usize::from(ahead) << 2;
+    if SAID[kind].fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    tracing::info!(
+        lists,
+        steps = does.len(),
+        copy = ?does[p],
+        copy_at = p,
+        step = ?does[i],
+        step_at = i,
+        ahead_of_the_copy = ahead,
+        reads_only_what_the_copy_wrote = inside,
+        same_list,
+        "steps on the card refused for a copy at its place in a list"
+    );
+}
+
 /// Whether every page of `[from, to)` can be read (through the kernel:
 /// asking Windows walks the page tables, milliseconds in the title's heap).
 /// `known`: pages that could be, of the same submission: its fills' places
@@ -692,7 +749,13 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let mut behind = None;
+        let planned = plan(&does, stage(), placed_order(), &mut behind);
+        #[cfg(feature = "diagnostics")]
+        if planned == Err(BEHIND_PLACED) {
+            said_behind(&does, &steps, behind, runs.len());
+        }
+        let chosen = planned?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -907,14 +970,20 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let f: Vec<f64> = place::FORWARDED.iter().map(|f| f.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited; {:.2} fills took a copy at its place's bytes from its upload \
+         memory, {:.0} bytes, and {:.2} those of a copy in a list ahead of theirs, {:.0} bytes (VICTORY_FORWARD_PLACED)",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        f[0],
+        f[1],
+        f[2],
+        f[3],
     );
     #[cfg(feature = "diagnostics")]
     {
