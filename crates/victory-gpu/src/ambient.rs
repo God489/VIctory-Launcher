@@ -128,6 +128,7 @@ fn air() -> f32 {
 /// estimate (run Q8-small-share). Outdoors it is the sky's light, true.
 fn most() -> f32 {
     let parse = |v: &str| v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 1.0);
+    #[cfg(all(windows, feature = "diagnostics"))]
     if let Some(v) = crate::live::value("VICTORY_AMBIENT_MOST").as_deref().and_then(parse) {
         return v;
     }
