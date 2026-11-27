@@ -146,7 +146,7 @@ fn build() -> [u8; 32] {
         }
         // Switches of a wave64 program's form added since, only when set: the translations
         // cached without them keep their key.
-        for name in ["VICTORY_LDS_ATOMICS", "VICTORY_WIDE_GROUPS"] {
+        for name in ["VICTORY_LDS_ATOMICS", "VICTORY_WIDE_GROUPS", "VICTORY_WAVE_WIDE_ONLY"] {
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(name.as_bytes());
                 bytes.push(b'=');

@@ -583,7 +583,7 @@ pub fn emit(
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
             );
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        let wide_on = wide_option.as_ref().map_or(scene_kernel || wide_only().contains(&c.digest), |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -735,6 +735,30 @@ pub fn emit(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+}
+
+/// `VICTORY_WAVE_WIDE_ONLY=<digest>,...` (a container's own digest, 32 hex digits): the programs
+/// that take the wave-wide form before any approximate one, as `VICTORY_WAVE_WIDE=1` makes
+/// every program do. To find which programs it suits: with all of them the card is lost in the
+/// first world frame of Grand Theft Auto VI on an RTX 3050 (run Q25-wave-wide: in an unnamed
+/// program, 92328756091f4dd762494dc07e8d80ac, at its first dispatch).
+fn wide_only() -> &'static [[u8; 16]] {
+    static ONLY: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| {
+        let list = std::env::var("VICTORY_WAVE_WIDE_ONLY").unwrap_or_default();
+        list.split(',')
+            .filter_map(|d| {
+                let d = d.trim();
+                (d.len() == 32).then(|| {
+                    let mut out = [0u8; 16];
+                    for (i, byte) in out.iter_mut().enumerate() {
+                        *byte = u8::from_str_radix(d.get(2 * i..2 * i + 2)?, 16).ok()?;
+                    }
+                    Some(out)
+                })?
+            })
+            .collect()
+    })
 }
 
 thread_local! {
