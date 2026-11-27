@@ -1044,6 +1044,26 @@ enum Wave {
     Mixed,
 }
 
+/// The LDS atomics that serve as a wave's reservation as the buffer ones do, and the
+/// reduction they take: the first lane adds (or takes the minimum, ...) its wave's total to a
+/// counter of the thread group's LDS and gets the old value back (Grand Theft Auto VI's
+/// 6b82bc7d22016cb5, `ds_add_rtn_u32` at 0x3a14, a program of 16 console waves the ray tracing
+/// runs: before, "a count or sum over the wave used as data", and no form translated it).
+fn lds_reservation(name: &str) -> Option<super::wave::Op> {
+    use super::wave::Op;
+    Some(match name {
+        "ds_add_u32" | "ds_add_rtn_u32" => Op::AddU,
+        "ds_min_u32" | "ds_min_rtn_u32" => Op::MinU,
+        "ds_max_u32" | "ds_max_rtn_u32" => Op::MaxU,
+        "ds_min_i32" | "ds_min_rtn_i32" => Op::MinI,
+        "ds_max_i32" | "ds_max_rtn_i32" => Op::MaxI,
+        "ds_or_b32" | "ds_or_rtn_b32" => Op::Or,
+        "ds_and_b32" | "ds_and_rtn_b32" => Op::And,
+        "ds_xor_b32" | "ds_xor_rtn_b32" => Op::Xor,
+        _ => return None,
+    })
+}
+
 /// Whether a console wave64 program may run with each host wave as a wave of its own
 /// ([`with_local_waves`]): its wave-wide values are used only as the allocation idiom uses
 /// them, which does not care how the threads are divided into waves. A first-lane number only
@@ -1110,6 +1130,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
+            Fields::Ds { data, .. } if lds_reservation(name).is_some() => data.clone(),
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
@@ -1197,7 +1218,15 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             ("v_lshl_add_u32", [Wave::Prefix, Wave::Plain, c]) if !wild(*c) => {
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
             }
-            // the reservation: the first lane adds its wave's total to a shared counter
+            // the reservation: the first lane adds its wave's total to a shared counter, in a
+            // buffer or in the group's LDS
+            (_, [Wave::Total(op)]) if lds_reservation(name) == Some(*op) => {
+                if !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                    return Err(TOTAL);
+                }
+                reserved = true;
+                Wave::Base
+            }
             (_, [Wave::Total(op)]) if name.contains("_atomic_") => {
                 let want = match op {
                     Op::AddU => "buffer_atomic_add",
@@ -1223,6 +1252,9 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     let sections: Vec<_> = (0..p.blocks.len()).map(|b| super::wave::sections(p, b)).collect();
     let order = crate::ir::reverse_postorder(&p.blocks);
     let pass = |kind: &mut HashMap<Value, Wave>, firsts: &mut HashSet<Value>, check: bool| -> Result<(), (usize, Why)> {
+        // values a guarded write made plain in its own lanes over a wave-dependent value the
+        // other lanes kept: the block and the guard of that write
+        let mut under: HashMap<Value, (usize, crate::structure::Bool)> = HashMap::new();
         for &b in &order {
             let block = &p.blocks[b];
             for phi in &block.phis {
@@ -1269,7 +1301,28 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if name.starts_with("s_cbranch") {
                     continue; // with the block's exit, below
                 }
-                let (k, reserved) = match step(inst, kind, firsts) {
+                // Such a value reads as plain where every lane that reads it ran the write: in
+                // its block (the same lanes entered it), under its guard or a narrower one.
+                // (Grand Theft Auto VI's 6b82bc7d22016cb5: the first lane's total goes to its
+                // LDS reservation in v4, then the appending lanes load into v4 and use it.)
+                let own: Vec<(Value, Wave)> = inst
+                    .reads
+                    .iter()
+                    .filter_map(|&(_, v)| {
+                        let &(wb, wg) = under.get(&v)?;
+                        let narrower = wb == b
+                            && st.guards[b][i].is_some_and(|g| g == wg || !st.bools.meet(&[(g, true), (wg, false)]));
+                        narrower.then(|| (v, of(kind, Some(v))))
+                    })
+                    .collect();
+                for &(v, _) in &own {
+                    put(kind, v, Wave::Plain);
+                }
+                let stepped = step(inst, kind, firsts);
+                for &(v, k) in &own {
+                    put(kind, v, k);
+                }
+                let (k, reserved) = match stepped {
                     Ok(r) => r,
                     Err(why) if check => return Err((inst.machine.offset, why)),
                     Err(_) => (Wave::Mixed, false),
@@ -1302,6 +1355,9 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                         && matches!(of(kind, inst.read(r)), Wave::First | Wave::Total(_) | Wave::Prefix)
                     {
                         kw = Wave::Mixed;
+                        if let Some(g) = st.guards[b][i] {
+                            under.insert(w, (b, g));
+                        }
                     }
                     put(kind, w, kw);
                 }
