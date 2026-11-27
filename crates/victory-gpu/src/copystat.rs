@@ -1506,7 +1506,13 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    // The heaviest 40, or as many as `VICTORY_GPU_TIMING_TOP` says (the 1,134 kinds past them
+    // were 37 of the card's 83 ms a frame in the dorm on an RTX 3050, run Q9-gpu-timing-after).
+    static TOP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let top = *TOP.get_or_init(|| {
+        std::env::var("VICTORY_GPU_TIMING_TOP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40)
+    });
+    for (what, (n, us, longest)) in by.into_iter().take(top) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,
