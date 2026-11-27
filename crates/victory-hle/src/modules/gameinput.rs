@@ -115,6 +115,88 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// The A button pressed for the player while the title shows its opening
+/// screens (`VICTORY_AUTO_A`, on unless `0`): his own pad had to be picked
+/// up for every start screen and prompt before the world. A for 0.15 s of
+/// every 2.5 s, from 5 s after input starts, until the title draws its world
+/// ([`AutoA::WORLD_DRAWS`] draws a frame or more, for 3 s: the menus, logos
+/// and loading screens draw tens to hundreds) or for 10 minutes at most;
+/// then never again, so nothing is pressed in play or in a cutscene. The
+/// press goes to the first pad there is (with the player's own buttons), or
+/// to the keyboard's stand-in.
+mod auto_a {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// What the presses go by, and the decision ([`AutoA::says`]).
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(super) struct AutoA {
+        /// Since when the world is drawn (time since input started).
+        pub(super) world_since: Option<Duration>,
+        /// Over: the world was drawn, or the time ran out.
+        pub(super) done: bool,
+    }
+
+    impl AutoA {
+        pub(super) const WORLD_DRAWS: f64 = 2000.0;
+        const WORLD_FOR: Duration = Duration::from_secs(3);
+        const FIRST: Duration = Duration::from_secs(5);
+        const EVERY: u128 = 2500;
+        const HELD: u128 = 150;
+        const MOST: Duration = Duration::from_secs(600);
+
+        /// Whether A is down at `t` since input started, with `draws` per
+        /// frame drawn lately.
+        pub(super) fn says(&mut self, t: Duration, draws: f64) -> bool {
+            if self.done {
+                return false;
+            }
+            if draws >= Self::WORLD_DRAWS {
+                let since = *self.world_since.get_or_insert(t);
+                if t.saturating_sub(since) >= Self::WORLD_FOR {
+                    self.done = true;
+                    return false;
+                }
+            } else {
+                self.world_since = None;
+            }
+            if t >= Self::MOST {
+                self.done = true;
+                return false;
+            }
+            t >= Self::FIRST && t.as_millis() % Self::EVERY < Self::HELD
+        }
+    }
+
+    fn on() -> bool {
+        // (The hub's tests read their fake pads as they set them.)
+        if cfg!(test) {
+            return false;
+        }
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("VICTORY_AUTO_A").is_none_or(|v| v != "0"));
+        *ON
+    }
+
+    /// Whether A is to be down at this poll ([`AutoA::says`]).
+    pub(super) fn press_now() -> bool {
+        static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+        static STATE: Mutex<AutoA> = Mutex::new(AutoA { world_since: None, done: false });
+        if !on() {
+            return false;
+        }
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.done {
+            return false;
+        }
+        let pressed = state.says(START.elapsed(), victory_gpu::draws_per_frame());
+        if state.done {
+            tracing::info!("the A button is no longer pressed for the player (VICTORY_AUTO_A): the world is drawn or 10 minutes passed");
+        }
+        pressed
+    }
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
@@ -430,11 +512,21 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (mut pads, mut keys) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys())
         };
+        if auto_a::press_now() {
+            // The first pad there is, or the keyboard's stand-in (its Enter).
+            match pads.iter_mut().flatten().next() {
+                Some(pad) => pad.buttons |= A,
+                None if !keys.iter().any(|k| k.virtual_key == 0x0D) => {
+                    keys.push(KeyState { virtual_key: 0x0D, scan_code: 0x1C, ..Default::default() });
+                }
+                None => {}
+            }
+        }
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
         self.deliver(events);
     }
@@ -1312,6 +1404,43 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod auto_a_tests {
+    use super::auto_a::AutoA;
+    use std::time::Duration;
+
+    /// A is pressed briefly and often through the menus, not in the first
+    /// seconds, and never again once the world has been drawn for 3 s (not
+    /// at a cutscene's first frames either); a dip in draws before that
+    /// starts the 3 s over.
+    #[test]
+    fn a_is_pressed_through_the_menus_and_never_in_the_world() {
+        let ms = Duration::from_millis;
+        let mut a = AutoA::default();
+        let menus = 120.0;
+        assert!(!a.says(ms(1_000), menus), "not in the first seconds");
+        assert!(a.says(ms(5_000), menus), "pressed at 5 s");
+        assert!(a.says(ms(7_600), menus), "and every 2.5 s");
+        assert!(!a.says(ms(7_700), menus), "for 0.15 s only");
+        let presses = (5_000..60_000).step_by(10).filter(|&t| a.says(ms(t), menus)).count();
+        assert_eq!(presses, 22 * 15, "22 presses of 0.15 s in 55 s of menus");
+        let world = AutoA::WORLD_DRAWS;
+        assert!(a.says(ms(62_500), world), "the world's first second: still pressing");
+        assert!(!a.says(ms(64_000), menus), "a loading screen again");
+        assert!(a.says(ms(65_000), world), "the 3 s start over");
+        assert!(!a.says(ms(68_100), world), "drawn for 3 s: over");
+        assert!(a.done);
+        assert!(!a.says(ms(70_000), menus), "never again, even back in a menu");
+    }
+
+    #[test]
+    fn it_gives_up_after_ten_minutes() {
+        let mut a = AutoA::default();
+        assert!(!a.says(Duration::from_secs(600), 10.0));
+        assert!(a.done);
     }
 }
 

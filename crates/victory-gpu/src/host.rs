@@ -1463,6 +1463,17 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// Draws per frame of the last second the frame line counted (0 before the
+/// first), as the window's caption shows them ([`draws_per_frame`]).
+static DRAWS_PER_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Draws per frame of the last second presented (0 before the first): a
+/// title's world draws thousands, its logos, menus and loading screens tens
+/// to hundreds.
+pub fn draws_per_frame() -> f64 {
+    f64::from_bits(DRAWS_PER_FRAME.load(Ordering::Relaxed))
+}
+
 /// The waits, in milliseconds, between tries of a host object the system
 /// refused memory for ([`short_of_memory`]): 1.6 s in all.
 const SHORT_OF_MEMORY_WAITS: [u64; 7] = [10, 25, 50, 100, 200, 400, 800];
@@ -9483,6 +9494,7 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        DRAWS_PER_FRAME.store(draws.to_bits(), Ordering::Relaxed);
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours

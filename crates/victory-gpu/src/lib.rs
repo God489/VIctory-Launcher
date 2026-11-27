@@ -130,6 +130,15 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// Draws per frame of the last second presented (0 before the first, and
+/// where there is no host).
+pub fn draws_per_frame() -> f64 {
+    #[cfg(windows)]
+    return host::draws_per_frame();
+    #[cfg(not(windows))]
+    0.0
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
