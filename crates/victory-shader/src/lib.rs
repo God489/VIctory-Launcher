@@ -26,7 +26,11 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 2;
+///
+/// 3: a wave64 program whose host waves each run on their own takes no exchange dwords of
+/// shared memory, and the first lane's reservation may be an atomic there (5a7e0531,
+/// 0396e3b6): 84 of Grand Theft Auto VI's compute translations came out different.
+pub const TRANSLATOR_VERSION: u32 = 3;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
