@@ -3391,6 +3391,187 @@ impl State {
         if !compute && !list_slots().is_empty() {
             text.push_str(&self.slots_text());
         }
+        text.push_str(&self.records_text(compute));
+        text.push_str(&self.views_text(compute));
+        text
+    }
+
+    /// For the frame listing, after a draw or dispatch whose shader
+    /// `VICTORY_LIST_RECORDS` names: the heap slots the records of one of
+    /// its buffers name (one `~slot` line each, as [`Self::slot_line`]: what
+    /// the title's heap and the host's hold there), and the textures at those
+    /// slots are saved with the frame's targets (`VICTORY_DUMP_TARGETS`),
+    /// written this frame or not.
+    ///
+    /// The title's lamp shadows are read this way: its mask generators take
+    /// a lamp's shadow map from the heap slot its shadow record holds (136
+    /// bytes a record, the slot number at 4), which no table names, so the
+    /// listing did not say which texture a lamp's shadow is compared with.
+    #[cfg(feature = "diagnostics")]
+    fn records_text(&self, compute: bool) -> String {
+        use std::fmt::Write;
+        let Some((hash, slot, dwords, stride, field)) = list_records() else {
+            return String::new();
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return String::new();
+        };
+        if !p.stages.iter().any(|s| s.shader.hash.starts_with(hash.as_str())) {
+            return String::new();
+        }
+        let Some(heap) = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+        else {
+            return String::new();
+        };
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(*slot)) else {
+            return String::new();
+        };
+        let Some((base, len)) = crate::descriptor::view(table + u64::from(*dwords) * 4)
+            .as_ref()
+            .and_then(crate::descriptor::host::buffer_range)
+        else {
+            return String::new();
+        };
+        let records = (len / stride).min(512);
+        let mut text = String::new();
+        let _ = write!(
+            text,
+            "\n    ~records s{slot}+{dwords} at {base:#x} bytes {len}: {records} of {stride} bytes, the slot number at {field}"
+        );
+        for i in 0..records {
+            let mut word = [0u8; 4];
+            if !crate::host::read_into((base + i * stride + field) as *const u8, &mut word) {
+                continue;
+            }
+            let index = u32::from_le_bytes(word);
+            let title = heap.handle(index).and_then(crate::descriptor::view);
+            if !title.as_ref().is_some_and(crate::descriptor::host::is_texture_view) {
+                continue;
+            }
+            if let Some(View::Shader(r, _)) = &title {
+                crate::capture::note_target(*r as This);
+            }
+            text.push_str(&Self::slot_line(heap, &format!("record {i}"), *field as usize, index));
+        }
+        text
+    }
+
+    /// For the frame listing, after a draw or dispatch whose shader
+    /// `VICTORY_DUMP_VIEWS` names (hash prefixes, comma-separated): the bytes
+    /// of the buffers and constants its tables hold, as the title's memory
+    /// has them (up to 8 MiB each, once a frame), saved beside the listing as
+    /// `frame-<n>-<hash>-<kind>-s<slot>+<dwords>.bin`, with a `~view` line
+    /// each. What a shader of the card wrote into one may not be there yet.
+    /// Its textures are noted as targets of the frame (a `~texture` line
+    /// each): what the shader read is then saved as the card holds it, the
+    /// title's own textures included (the blue noise its shadow filters turn
+    /// their samples by is one, and nothing else showed what the card got).
+    #[cfg(feature = "diagnostics")]
+    fn views_text(&self, compute: bool) -> String {
+        use std::fmt::Write;
+        let wanted = dump_views();
+        if wanted.is_empty() {
+            return String::new();
+        }
+        let (Some(p), Some(folder)) =
+            (crate::pipeline::host_pipeline(self.pipeline as This), crate::capture::folder())
+        else {
+            return String::new();
+        };
+        let frame = crate::queue::presented() + 1;
+        let mut text = String::new();
+        for stage in &p.stages {
+            if !wanted.iter().any(|w| stage.shader.hash.starts_with(w.as_str())) {
+                continue;
+            }
+            let t = stage.translated();
+            // Once a frame: the code the card was given for this stage (saved beside the
+            // listing, to disassemble) and the static samplers its root signature has.
+            // The title's lamp-shadow generators compare with an immediate sampler; what
+            // they wrote looked like plain reads, and the cache serves translations of
+            // earlier builds, so what the listing shows of a shader had to be what ran.
+            let hash: String = stage.shader.hash.chars().take(8).collect();
+            let code = folder.join(format!("frame-{frame}-{hash}-in-use.dxil"));
+            if !code.exists() && std::fs::write(&code, &t.host.dxil).is_ok() {
+                let _ = write!(
+                    text,
+                    "\n    ~code {} bytes {} blake3 {}",
+                    code.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
+                    t.host.dxil.len(),
+                    &blake3::hash(&t.host.dxil).to_hex()[..16]
+                );
+                for (n, (words, s)) in t.host.samplers.iter().zip(&t.host.static_samplers).enumerate() {
+                    let _ = write!(
+                        text,
+                        "\n    ~sampler s{n} words {:08x} {:08x} {:08x} {:08x} filter {:#x} comparison {} address {:?} lod {}..{}",
+                        words[0], words[1], words[2], words[3], s.filter, s.comparison, s.address, s.min_lod, s.max_lod
+                    );
+                }
+                if t.host.samplers.len() != t.host.static_samplers.len() {
+                    let _ = write!(
+                        text,
+                        "\n    ~sampler {} sets of words, {} static samplers",
+                        t.host.samplers.len(),
+                        t.host.static_samplers.len()
+                    );
+                }
+            }
+            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
+                let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                    continue;
+                };
+                let range = match &view {
+                    View::Constant(address, size) => Some((*address, u64::from(*size))),
+                    other => crate::descriptor::host::buffer_range(other),
+                };
+                let Some((address, len)) = range else {
+                    // A texture: its texels as the card has them go out with the
+                    // frame's targets (`VICTORY_DUMP_TARGETS=1`, raw with
+                    // `VICTORY_DUMP_RAW=1`); the line says which dump is this slot's.
+                    let texture = match &view {
+                        View::Shader(r, _) | View::Unordered(r, ..) => Some(*r),
+                        placed @ View::Placed(false, ..) => match crate::descriptor::host::placed_texture(placed) {
+                            Some(View::Shader(r, _)) => Some(r),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(r) = texture.filter(|&r| crate::resource::host_made(r as This).is_some()) {
+                        crate::capture::note_target(r as This);
+                        let _ = write!(
+                            text,
+                            "\n    ~texture {:?} s{}+{} is {:?}",
+                            u.kind, u.slot, u.table_offset_dwords, r as This
+                        );
+                    }
+                    continue;
+                };
+                let hash: String = stage.shader.hash.chars().take(8).collect();
+                let name = format!(
+                    "frame-{frame}-{hash}-{:?}-s{}+{}.bin",
+                    u.kind, u.slot, u.table_offset_dwords
+                );
+                let path = folder.join(&name);
+                if path.exists() {
+                    continue;
+                }
+                let mut bytes = vec![0u8; (len as usize).min(8 << 20)];
+                if !bytes.is_empty()
+                    && crate::host::read_into(address as *const u8, &mut bytes)
+                    && std::fs::write(&path, &bytes).is_ok()
+                {
+                    let _ = write!(text, "\n    ~view {name} at {address:#x} bytes {len}");
+                }
+            }
+        }
         text
     }
 
@@ -4795,6 +4976,42 @@ fn list_slots() -> &'static [String] {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
         std::env::var("VICTORY_LIST_SLOTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+/// `VICTORY_LIST_RECORDS=<shader hash prefix>:<table slot>:<table dwords>:<record bytes>:<slot number at>`
+/// (diagnostics): the shader, the buffer among its tables, and where each of
+/// the buffer's records holds a heap slot number ([`State::records_text`]).
+/// For the title's mask generators: `5cf00dc39042edaf:0:0:136:4`.
+#[cfg(feature = "diagnostics")]
+fn list_records() -> Option<&'static (String, u8, u32, u64, u64)> {
+    static WHICH: std::sync::OnceLock<Option<(String, u8, u32, u64, u64)>> = std::sync::OnceLock::new();
+    WHICH
+        .get_or_init(|| {
+            let text = std::env::var("VICTORY_LIST_RECORDS").ok()?;
+            let mut parts = text.split(':').map(str::trim);
+            let hash = parts.next()?.to_ascii_lowercase();
+            let slot = parts.next()?.parse().ok()?;
+            let dwords = parts.next()?.parse().ok()?;
+            let stride: u64 = parts.next()?.parse().ok()?;
+            let field: u64 = parts.next()?.parse().ok()?;
+            (!hash.is_empty() && field + 4 <= stride).then_some((hash, slot, dwords, stride, field))
+        })
+        .as_ref()
+}
+
+/// `VICTORY_DUMP_VIEWS=<shader hash prefixes>` (diagnostics): the shaders
+/// whose buffers and constants a frame listing saves ([`State::views_text`]).
+#[cfg(feature = "diagnostics")]
+fn dump_views() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("VICTORY_DUMP_VIEWS")
             .unwrap_or_default()
             .split(',')
             .map(|s| s.trim().to_ascii_lowercase())

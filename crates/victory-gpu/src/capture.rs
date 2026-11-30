@@ -362,6 +362,29 @@ fn raw_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_DUMP_RAW"))
 }
 
+/// Bytes a texel of a plain (not block-compressed, not planar video) format
+/// takes in a read-back, 0 for the others: what `VICTORY_DUMP_RAW=1` can
+/// write as it is. A picture keeps three of a target's four channels scaled
+/// to show structure; the title packs numbers into all four (a normal in
+/// twelve bits a component over three of them, an object's index in two).
+fn raw_texel_bytes(format: i32) -> usize {
+    match format {
+        // R32G32B32A32
+        1..=4 => 16,
+        // R16G16B16A16, R32G32
+        9..=18 => 8,
+        // R10G10B10A2, R11G11B10, R8G8B8A8, R16G16, R32 and D32, R24G8
+        23..=47 => 4,
+        // R8G8, R16 and D16
+        48..=59 => 2,
+        // R8, A8
+        60..=65 => 1,
+        // B8G8R8A8, B8G8R8X8
+        87..=93 => 4,
+        _ => 0,
+    }
+}
+
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_DUMP_TARGETS"))
@@ -426,15 +449,57 @@ fn dump_one(
             && d.DepthOrArraySize == 1)
             .then(|| read_back_of(&host.device, &list.list, texture, 1))
             .flatten();
+        // With `VICTORY_DUMP_RAW=1`, the other slices of a one-level array too (the first
+        // is the picture): the title keeps a lamp's shadow in the three slices of one
+        // (two opposite faces of a cube side by side in each), and the first slice alone
+        // did not say what the others hold; its blue noise is an array as well.
+        let mut slices = Vec::new();
+        if raw_on() && d.MipLevels == 1 && raw_texel_bytes(d.Format.0) != 0 {
+            for slice in 1..u32::from(d.DepthOrArraySize).min(8) {
+                if let Some(read) = read_back_of(&host.device, &list.list, texture, slice) {
+                    slices.push((slice, read));
+                }
+            }
+        }
         if state != copy {
             list.list
                 .ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
         }
-        (read, stencil)
+        ((read, stencil), slices)
     };
-    let (read, stencil) = read;
+    let ((read, stencil), slices) = read;
     list.close();
     host.execute(&[&list]);
+    for (slice, (buffer, footprint)) in &slices {
+        let f = footprint.Footprint;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy finished; the mapping spans the footprint's rows.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                continue;
+            }
+            let pitch = f.RowPitch as usize;
+            let row = f.Width as usize * raw_texel_bytes(f.Format.0);
+            if row == 0 || row > pitch || f.Height == 0 {
+                buffer.Unmap(0, None);
+                continue;
+            }
+            // (The last row has no padding after it.)
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (f.Height as usize - 1) + row);
+            let mut out = Vec::with_capacity(row * f.Height as usize);
+            for y in 0..f.Height as usize {
+                out.extend_from_slice(&rows[y * pitch..y * pitch + row]);
+            }
+            if let Some(folder) = folder() {
+                let name = format!(
+                    "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}-slice{slice}.bin",
+                    d.Width, d.Height, d.Format.0
+                );
+                let _ = std::fs::write(folder.join(name), out);
+            }
+            buffer.Unmap(0, None);
+        }
+    }
     if let Some((buffer, footprint)) = stencil {
         stencil_values(&buffer, &footprint, frame, resource);
     }
@@ -468,20 +533,18 @@ fn dump_one(
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
-        // `VICTORY_DUMP_RAW=1`: the texels of integer and single-channel targets as they are
-        // (one row after another without the rows' padding, as `<name>.bin`): the pictures
-        // are scaled to show structure, and a table of indices or of 8-bit values (the
-        // title's shadow-mask table: 0 to 255 a tile's visibility, more a page's number)
-        // is read by its numbers.
+        // `VICTORY_DUMP_RAW=1`: the texels as they are (one row after another without the
+        // rows' padding, as `<name>.bin`): the pictures are scaled to show structure, and
+        // a table of indices or of 8-bit values (the title's shadow-mask table: 0 to 255
+        // a tile's visibility, more a page's number) is read by its numbers.
         if raw_on() {
-            let texel = match d.Format.0 {
-                // R32_UINT, R32_FLOAT, R32_SINT; R16_UINT, R16_FLOAT...; R8_UINT, R8_UNORM
-                41..=43 => 4,
-                53..=59 => 2,
-                60..=64 => 1,
-                _ => 0,
-            };
-            if texel != 0 && f.Width as usize * f.Height as usize * texel <= 32 << 20 {
+            // (The plane read back names its own format: 32 bits a texel for the depth
+            // of a depth-stencil target.)
+            let texel = raw_texel_bytes(f.Format.0);
+            if texel != 0
+                && f.Width as usize * texel <= pitch
+                && f.Width as usize * f.Height as usize * texel <= 32 << 20
+            {
                 let mut out = Vec::with_capacity(f.Width as usize * f.Height as usize * texel);
                 for y in 0..f.Height as usize {
                     out.extend_from_slice(&rows[y * pitch..y * pitch + f.Width as usize * texel]);
