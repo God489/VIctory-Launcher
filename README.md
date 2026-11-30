@@ -24,7 +24,10 @@ by Microsoft. **Not playable yet** on most machines: see "Where it stands".
    (merged in `39335a3`; it is built on the same base): see below.
 4. **8 GB cards with 16 GB of RAM** (1.4.0): runs that ended by themselves now go on, the
    Scarlett picture fixes of avatarmanz #329, and Marvisak #3304's mesh groups: see below.
-5. **The launcher** ([launcher/](launcher/)): a window for all of it.
+5. **Three times the frame rate on an 8 GB card, and runs that get into the world** (1.5.0):
+   about 290 ms a frame became about 100, and the game no longer ends itself at the world's
+   first frame after a new build: see below.
+6. **The launcher** ([launcher/](launcher/)): a window for all of it.
 
 ### The fixes, and how they are known to work
 
@@ -155,6 +158,72 @@ The memory census behind this: 20 GB of private memory and 13 GB of page-file-ba
 at the scene, 6.4-7.4 GB of it in shared memory, and 10-26k hard page reads a second.
 Paging is what holds the frame rate there.
 
+### 1.5.0: three times the frame rate on an 8 GB card, and runs that get into the world
+
+The same PC (RTX 3050 with 8 GB, 16 GB of RAM), the opening scene played as Series S with
+the launcher's own settings:
+
+| | before | 1.5.0 |
+|---|---|---|
+| a frame in the opening scene | 286 to 295 ms (about 3.4 fps) | **100 to 104 ms** (median, about 10 fps) |
+| the world's first frame after a new translation | 30 s, then the game ended itself | **5.8 s** |
+| pipelines that run built itself while it loaded | 132 of 2,857 | 1 |
+
+What made the frames shorter (the first two did most of it, and each has a test that fails
+without it):
+
+- **Small copies have a share of the card of their own** (`76869811`). The game runs a
+  neural network every frame (six shaders of 8-bit dot products, likely its FidelityFX
+  upscaler) over one 21 MB buffer. About 3,200 small copies, charged 64 KiB each, filled
+  the 512 MB of the card kept for copies first, so that buffer stayed in the PC's memory
+  and crossed to the card every frame: about 120 ms of the card's 270. Copies under 1 MiB
+  now have a quarter of that room to themselves.
+- **The title's large memory blocks are watched for writes** (`dc313eef`). Blocks of
+  64 KiB and more that the title takes from `XMemAllocDefault` (its Direct3D buffers, up to
+  82 MB) came from a heap Windows cannot watch, so four of them were copied whole and
+  compared every frame: 127 to 134 ms of a frame. Each has a write-watched reservation of
+  its own.
+- **Copies of the title's views in spare buffers; fills behind a copy land at its place**
+  (`3d0ed909`): 530 to 332 ms a frame in one run that alternated the two ways, and
+  submissions turned down went from 0.44 to 0.03 a frame.
+- **Wave64 shared memory on 32-lane cards** (`5a7e0531`, `0396e3b6`): an atomic on
+  group-shared memory is a console wave's reservation too, and memory written only by
+  atomics needs no barrier. 84 of the game's compute programs translate differently: the
+  translator's version is 3, and every shader is translated again once.
+
+What stopped runs at the world's door:
+
+- **The game's own watchdog does not end the run** (`77a9f918`). The game keeps a thread
+  that ends the process on purpose when its main loop has not come round for 30 seconds: on
+  the console that means the GPU hangs. Here it happened with nothing wrong, while
+  pipelines were built beside the world's first frame, and whenever a frame was recorded
+  (`VICTORY_RECORD`, [docs/replay.md](docs/replay.md)). Those ends are stepped over, exactly
+  where the fault is one of them, and the game waits on; its other deliberate ends are left
+  alone. With it the frame recorder finished its first capture of the world on that PC (the
+  game stood still for 220 s). `VICTORY_TITLE_WATCHDOG=1` lets the game end the run.
+- **Warm pipelines saves them where the game loads them** (`e5455bd3`). `victory warm`
+  left what it built to the driver's own cache, from eight processes at once, and the
+  driver kept only part of that: 200 pipelines the eight had built in 31 s took one more
+  process 32 s to build again, while 200 a single process had built took the next process
+  3 s instead of 54. The pipelines earlier runs drew with are now built by one process into
+  the pipeline library, where a run loads them from. On that PC 301 of the 2,857 were
+  missing after the old way; built and saved in 211 s; asked again, 0 were built in 7 s.
+- **Launcher 1.5.0** (`6a9ba183`, `49de1ea3`): Play offers "Prepare, then play" when this
+  build has not prepared the game yet (Prepare shaders, Warm pipelines, then the game).
+  The window resizes from every edge, maximizes without covering the taskbar and keeps its
+  size; the end of a run that failed stays on screen with its logs; settings can be
+  searched.
+
+Still wrong on that PC, and not changed by 1.5.0: rooms and characters out of the sun are
+dark. The title lights them with ray-traced indirect light, which needs the structure
+builder (two of its programs have no form for 32-lane cards yet, and it wants more memory
+than 8 GB); without it the stand-in estimate (`VICTORY_AMBIENT`) gives the room behind a
+window a tenth or less of the light at the window (0.09 to 0.12 against 1 to 1.8, measured
+in the opening shot). Ceiling lamps also give a quarter to a half of their light, and light
+what is in shadow: the lamp shadow masks hold the shadow map's depth where a comparison
+belongs, and the cause is not found yet (the card compares correctly outside the game:
+`crates/victory-gpu/tests/compare_probe.rs`).
+
 ### The launcher
 
 - **Play:** drop the game folder on the window, or browse to it. It reads
@@ -163,7 +232,8 @@ Paging is what holds the frame rate there.
   or Safe. Time, fps and frame time live from VIctory's caption; Stop ends every process
   VIctory started (a job object).
 - **Before the first run:** Prepare shaders (`victory shaders`) and Warm pipelines
-  (`victory warm --used`).
+  (`victory warm --used`). Play offers both, then starts the game, when a new build has not
+  prepared your game yet.
 - **This PC:** AVX2, the GPU VIctory will use with its D3D12 wave lanes, shader model and
   mesh shader tier, RAM and free commit.
 - **Settings:** each one names the variable it sets: mode, ray-traced light
@@ -180,10 +250,11 @@ From the base's measurements (one PC: i9-12900K, 64 GB, RX 7900 XTX, 1440p): men
 the prologue indoors 13-20 fps; the first boat mission 19-22 fps; a street chase 6-10 fps;
 40-46 GB of private memory, so **64 GB of RAM is recommended**. On an RTX 5090 with 32 GB
 (cool_fox's measurements, its Limited profile): 54 ms a frame in the opening street,
-34 GB at the peak. On an RTX 3050 (8 GB) with 16 GB of RAM (1.4.0): the prologue's
-opening at 450 to 500 ms a frame (about 2 fps), 21 GB of private memory, and paging is the
-limit. The fixes above make the console's wave64 programs give the console's values on
-NVIDIA.
+34 GB at the peak. On an RTX 3050 (8 GB) with 16 GB of RAM (1.5.0): the opening scene at
+about 100 ms a frame (about 10 fps; 286 to 295 ms before), 19 to 21 GB of private memory,
+and paging is the limit; rooms and characters out of the sun are dark there, as "1.5.0"
+above says. The fixes above make the console's wave64 programs give the console's values
+on NVIDIA.
 
 ## Requirements
 
