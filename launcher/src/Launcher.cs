@@ -195,6 +195,7 @@ namespace VictoryLauncher
             MinimumSize = new Size(Math.Min((int)(1000 * scale), area.Width), Math.Min((int)(660 * scale), area.Height));
             Size = new Size(Math.Min(w, area.Width), Math.Min(h, area.Height));
             CenterToScreen();
+            BoundMaximized();
             if (maximized) ToggleMaximize();
         }
 
@@ -222,10 +223,25 @@ namespace VictoryLauncher
                 WindowState = FormWindowState.Normal;
                 return;
             }
+            BoundMaximized();
+            WindowState = FormWindowState.Maximized;
+        }
+
+        /// Where the window goes when it is maximized, by the launcher or by Windows itself
+        /// (Win+Up, a drag to the top edge): set ahead, for the screen it is on. Set only by the
+        /// launcher's own button, Windows' way covered the taskbar (2560 x 1440 of a working
+        /// area of 2560 x 1392).
+        void BoundMaximized()
+        {
             var screen = Screen.FromHandle(Handle);
             var area = screen.WorkingArea;
             MaximizedBounds = new Rectangle(area.X - screen.Bounds.X, area.Y - screen.Bounds.Y, area.Width, area.Height);
-            WindowState = FormWindowState.Maximized;
+        }
+
+        protected override void OnMove(EventArgs e)
+        {
+            base.OnMove(e);
+            if (IsHandleCreated && WindowState == FormWindowState.Normal) BoundMaximized();
         }
 
         protected override void OnResize(EventArgs e)
