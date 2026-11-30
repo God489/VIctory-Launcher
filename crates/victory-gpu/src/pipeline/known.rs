@@ -10,7 +10,9 @@
 //! compiled when a draw wants it. Making all of them in the running title
 //! (`VICTORY_EARLY_ALL=1`) ended it inside the driver's compiler; made here,
 //! a compiler that crashes or hangs ends a child process, costs that pipeline
-//! alone and is named in `warm-bad.txt`.
+//! alone and is named in `warm-bad.txt`. Those earlier runs drew with are then
+//! made once more through the pipeline library and saved in it ([`keep`]): a
+//! run loads them from there, whatever the driver's cache kept.
 //!
 //! Two files beside the library, both only ever added to (a torn end is cut
 //! off): `known-shaders.bin` (stage, hash, length, container) and
@@ -268,31 +270,107 @@ pub fn use_translations(dir: PathBuf) {
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
-    let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
+    let listed = Listed::of(dir, which);
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
-    let wanted: HashSet<usize> = which.iter().copied().collect();
-    let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
-        if wanted.contains(&n) {
-            entries.insert(n, bytes.to_vec());
-        }
-    });
-    let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
-    };
     for n in which {
-        let Some(entry) = entries.get(n) else { continue };
+        let Some(entry) = listed.entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
+        let made = listed.host_pipeline(entry, &mut file);
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+    }
+}
+
+/// What [`keep`] did: host pipelines the library did not hold and holds now,
+/// those it held already, title pipelines that have none, and the bytes the
+/// library's last save wrote (0: nothing was added).
+pub struct Kept {
+    pub made: u64,
+    pub loaded: u64,
+    pub refused: u64,
+    pub bytes: u64,
+}
+
+/// Makes the host pipelines of those of `which` through the pipeline library
+/// in `dir`, `threads` at a time, and saves the library: a run then loads
+/// them from it. What [`make`] leaves to the driver's cache was not all there
+/// for the run: 200 of the pipelines eight processes had made at once took a
+/// process with an empty library 54 s to make again (14 of them a second or
+/// more each, up to 5.9 s), and 3 s once that one process had made them. The
+/// run after a new translation made 132 of its 2,857 itself while it loaded,
+/// its first world frame took 30 s and the title's watchdog ended it (run
+/// R4-cmpfix). `each` as for [`make`], from the threads.
+pub fn keep(dir: &Path, which: &[usize], threads: usize, each: impl Fn(usize, Option<(f64, bool)>) + Sync) -> Kept {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    super::library::use_pipeline_cache(dir.to_path_buf());
+    let listed = Listed::of(dir, which);
+    let (next, refused) = (AtomicUsize::new(0), AtomicU64::new(0));
+    std::thread::scope(|s| {
+        for _ in 0..threads.max(1) {
+            s.spawn(|| {
+                let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+                while let Some(n) = which.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(entry) = listed.entries.get(n) else { continue };
+                    each(*n, None);
+                    let began = std::time::Instant::now();
+                    let made = listed.host_pipeline(entry, &mut file);
+                    refused.fetch_add(u64::from(!made), Ordering::Relaxed);
+                    let ms = began.elapsed().as_secs_f64() * 1e3;
+                    // One that took long: a run that has to make it again
+                    // (another driver) lets it wait for the others.
+                    let key: String = entry.iter().take(16).map(|b| format!("{b:02x}")).collect();
+                    super::library::note_time(&key, ms as u64);
+                    each(*n, Some((ms, made)));
+                    // What is made so far outlives a compiler that ends the
+                    // process (written at most every 20 s, as in a run).
+                    super::library::save(false);
+                }
+            });
+        }
+    });
+    super::library::save(true);
+    Kept {
+        made: super::library::MADE.load(Ordering::Relaxed),
+        loaded: super::library::LOADED.load(Ordering::Relaxed),
+        refused: refused.into_inner(),
+        bytes: super::library::SAVED.load(Ordering::Relaxed),
+    }
+}
+
+/// The entries of the pipelines asked for, and where each container is in
+/// the shaders' file.
+struct Listed {
+    places: HashMap<[u8; 32], (u8, u64, u32)>,
+    entries: HashMap<usize, Vec<u8>>,
+}
+
+impl Listed {
+    fn of(dir: &Path, which: &[usize]) -> Listed {
+        let mut places = HashMap::new();
+        walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
+        let wanted: HashSet<usize> = which.iter().copied().collect();
+        let mut entries = HashMap::new();
+        walk_pipelines(dir, |n, bytes| {
+            if wanted.contains(&n) {
+                entries.insert(n, bytes.to_vec());
+            }
+        });
+        Listed { places, entries }
+    }
+
+    /// Whether the pipeline of `entry` has a host pipeline: made (or loaded)
+    /// now and let go again. `file` is the shaders' file.
+    fn host_pipeline(&self, entry: &[u8], file: &mut std::fs::File) -> bool {
+        let mut read = |hash: &[u8; 32]| {
+            let &(_, at, len) = self.places.get(hash)?;
+            let mut bytes = vec![0; len as usize];
+            file.seek(SeekFrom::Start(at)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        parse(entry, &mut read)
+            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+            .is_some()
     }
 }
 

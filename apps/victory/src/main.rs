@@ -120,7 +120,9 @@ enum Command {
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
+    /// of the translator or the driver. Goes on where it was stopped. Those
+    /// earlier runs drew with are then saved in the pipeline library, where a
+    /// run loads them from.
     #[cfg(windows)]
     Warm {
         /// Processes at once (default: two thirds of the logical cores).
@@ -138,6 +140,9 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (What the process that saves them in the library is given.)
+        #[arg(long, hide = true)]
+        keep: Option<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -228,7 +233,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, keep } => warm::run(jobs, limit, again, used, these, keep),
         Command::Run {
             exe,
             unimplemented,
