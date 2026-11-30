@@ -486,8 +486,9 @@ namespace VictoryLauncher
                     { "seconds", (DateTime.Now - started).TotalSeconds },
                     { "crashLog", FindCrashLog() ?? "" },
                 });
+                // back as it was before it was minimized (maximized, if so)
                 if (WindowState == System.Windows.Forms.FormWindowState.Minimized)
-                    WindowState = System.Windows.Forms.FormWindowState.Normal;
+                    Native.ShowWindow(Handle, 9); // SW_RESTORE
                 return;
             }
             IntPtr h;

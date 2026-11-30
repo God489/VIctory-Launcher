@@ -43,7 +43,7 @@ const DEFAULTS = {
   console: 'auto', memory: 'auto', mode: 'fast', ambientMode: 'estimate', patches: 'rtx', output: 'auto', textureCheck: 'exact', lastResort: 'on', fps60: false, panel: false, pipelineBook: 'on', rayTracing: false,
   ambient: '0.8', textureBack: 'on', unimplemented: 'trap', strict: false, titleArgs: '', customEnv: '',
   dataDir: '', cacheDir: '', minimizeOnPlay: false, logLevel: 'info',
-  scanLanes: 'auto', scanValidate: true, firstRunSeen: false,
+  scanLanes: 'auto', scanValidate: true, firstRunSeen: false, shadersBuild: '', warmBuild: '',
 };
 const AMBIENT = 0.8;
 const S = { settings: {}, info: {}, game: null, system: null, running: false, started: 0, scanning: false };
@@ -65,18 +65,38 @@ function toast(text, kind = '') {
   const t = document.createElement('div');
   t.className = 'toast ' + kind;
   t.textContent = text;
+  t.title = 'Click to hide';
+  t.onclick = () => t.remove();
   $('#toasts').appendChild(t);
   setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 300); }, kind === 'bad' ? 6500 : 3800);
 }
-function confirmBox(title, text, yes = 'OK') {
+// A question with two answers. Escape and a click beside the box are "Cancel"; Enter and
+// Space act on the button that has the focus, which is the answer asked for at first.
+function confirmBox(title, text, yes = 'OK', no = 'Cancel') {
   return new Promise(resolve => {
+    const modal = $('#modal'), before = document.activeElement;
     $('#mTitle').textContent = title;
     $('#mText').textContent = text;
     $('#mYes').textContent = yes;
-    $('#modal').hidden = false;
-    const done = v => { $('#modal').hidden = true; $('#mYes').onclick = $('#mNo').onclick = null; resolve(v); };
+    $('#mNo').textContent = no;
+    modal.hidden = false;
+    const key = e => {
+      if (e.key === 'Escape') { e.preventDefault(); done(false); }
+      // the focus stays inside the box
+      if (e.key === 'Tab') { e.preventDefault(); (document.activeElement === $('#mYes') ? $('#mNo') : $('#mYes')).focus(); }
+    };
+    const done = v => {
+      modal.hidden = true;
+      $('#mYes').onclick = $('#mNo').onclick = modal.onmousedown = null;
+      document.removeEventListener('keydown', key, true);
+      if (before && before.focus) before.focus();
+      resolve(v);
+    };
     $('#mYes').onclick = () => done(true);
     $('#mNo').onclick = () => done(false);
+    modal.onmousedown = e => { if (e.target === modal) done(false); };
+    document.addEventListener('keydown', key, true);
+    $('#mYes').focus();
   });
 }
 const sm = v => v ? (v >> 4) + '.' + (v & 15) : '—';
@@ -92,15 +112,33 @@ function go(page) {
 }
 $$('#nav button').forEach(b => b.onclick = () => go(b.dataset.page));
 $('#btnMin').onclick = () => send('minimize');
+$('#btnMax').onclick = () => send('maximize');
 $('#btnClose').onclick = async () => {
   if (S.running && !(await confirmBox('Close the launcher?', 'The game keeps running. You can open the launcher again later; its log of this session is saved to a file.', 'Close'))) return;
   send('close');
 };
+// The window has no frame of its own: the top bar and the brand move it, a second press
+// there within the double-click time maximizes it (the first one hands the mouse to
+// Windows, so the page never sees a "dblclick"), and its edges resize it (.edges).
+let lastGrab = 0;
 document.addEventListener('mousedown', e => {
   if (e.button !== 0 || !host) return;
   const d = e.target.closest('[data-drag]');
-  if (d && !e.target.closest('button, input, a, .seg')) { e.preventDefault(); send('drag'); }
+  if (!d || e.target.closest('button, input, a, .seg')) return;
+  e.preventDefault();
+  const now = Date.now();
+  if (now - lastGrab < 450) { lastGrab = 0; send('maximize'); }
+  else { lastGrab = now; send('drag'); }
 });
+$$('#edges i').forEach(i => i.addEventListener('mousedown', e => {
+  if (e.button !== 0 || !host) return;
+  e.preventDefault();
+  send('resize', { edge: i.dataset.edge });
+}));
+handlers.window = w => {
+  document.body.classList.toggle('maxed', !!(w && w.maximized));
+  $('#btnMax').title = w && w.maximized ? 'Restore' : 'Maximize';
+};
 document.addEventListener('keydown', e => {
   if ((e.ctrlKey && ['r', 'p', 'f', 'u', 's', '+', '-', '=', '0'].includes(e.key.toLowerCase())) || e.key === 'F5') e.preventDefault();
 });
@@ -199,18 +237,40 @@ handlers.verified = r => {
 };
 
 // play / stop
-$('#btnPlay').onclick = async () => {
+async function startGame() {
   const b = $('#btnPlay');
   b.disabled = true; b.classList.add('busy');
   try {
     const st = await call('play');
     if (!get('firstRunSeen')) set('firstRunSeen', true);
     $('#firstRun').hidden = true;
+    $('#lastRun').hidden = true;
     applyState(st);
     toast('Starting the game…', 'ok');
   } catch (e) {
     toast(e.message, 'bad');
   } finally { b.disabled = false; b.classList.remove('busy'); }
+}
+// Whether the shaders were translated and the pipelines warmed with this build of VIctory.
+// A build that translates differently makes every changed pipeline again during the first
+// run: its first frames then took 8 to 33 s each, and the game's own GPU watchdog ended it
+// (2026-11-30, the build that fixed shadow comparisons).
+const preparedFor = build => !!build && get('shadersBuild') === build && get('warmBuild') === build;
+let preparing = false, askedFor = '';
+$('#btnPlay').onclick = async () => {
+  const build = S.info.victoryCommit || '';
+  if (build && !preparedFor(build) && askedFor !== build) {
+    askedFor = build;
+    const prepare = await confirmBox('Prepare this build first?',
+      'This VIctory build has not prepared your game yet. Prepare shaders and warm pipelines now, a few minutes once, then the game starts. Without them its first frames can take so long that the game stops by itself.',
+      'Prepare, then play', 'Play now');
+    if (prepare) {
+      preparing = true;
+      if (!(await startTool(get('shadersBuild') === build ? 'warm' : 'shaders'))) preparing = false;
+      return;
+    }
+  }
+  await startGame();
 };
 $('#btnStop').onclick = async () => {
   if (await confirmBox('Stop the game?', 'Unsaved progress is lost. VIctory and the game end at once.', 'Stop')) send('stop');
@@ -254,8 +314,18 @@ handlers.exited = r => {
   const why = (r.error || '').replace(/^\S+Z\s+ERROR\s+/, '').replace(/^VIctory:\s*/, '');
   if (r.code === 0) toast(`The game ended after ${mins} min.`, 'ok');
   else if (r.stopped) toast('The game was stopped.', 'warn');
-  else toast(`The game stopped with code ${code}${why ? ': ' + why : ''}. See Logs${r.crashLog ? ' and crashes.log' : ''}.`, 'bad');
+  else {
+    // A run that ended by itself stays on the page until the next one: a toast is gone in
+    // seconds, and the reason is what the player looks for when coming back to the window.
+    $('#lastRunHead').textContent = `The game stopped by itself after ${mins} min (code ${code}).`;
+    $('#lastRunText').textContent = why || 'It left no error line; the log holds its last lines.';
+    $('#lastRunCrash').hidden = !r.crashLog;
+    $('#lastRun').hidden = false;
+    toast(`The game stopped with code ${code}.`, 'bad');
+  }
 };
+$('#lastRunX').onclick = () => { $('#lastRun').hidden = true; };
+$('#lastRunLogs').onclick = () => go('logs');
 
 // ---------------- this PC ----------------
 function tile(cls, k, v, d) { return `<div class="tile ${cls}"><div class="k"><i></i>${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`; }
@@ -266,8 +336,11 @@ function renderSystem() {
   const t = [];
   const cpu = (s.cpu || 'Unknown CPU').replace(/\((R|TM|tm)\)/g, '').replace(/\b(CPU|Processor)\b/g, '').replace(/\s*@.*$/, '').replace(/\d+-Core/, '').replace(/\s+/g, ' ').trim();
   t.push(tile(s.avx2 ? '' : 'bad', 'Processor', esc(cpu), s.avx2 ? `${s.cores} threads · AVX2` : 'No AVX2: VIctory needs it'));
-  t.push(tile(g.d3d12 ? (g.vram >= 15 * 1073741824 ? '' : 'warn') : 'bad', 'Graphics', esc(g.name || 'No GPU found'),
-    g.d3d12 ? `${fmtGB(g.vram)} video memory${g.vram < 15 * 1073741824 ? ' · the world uses more than a 16 GB card has' : ''}` : esc(g.error || 'No Direct3D 12 device')));
+  // Under 12 GB the game is played as Series S (Auto), which is what an 8 GB card was
+  // measured with; under 8 GB nothing was tried.
+  const vramNote = g.vram >= 12 * 1073741824 ? '' : g.vram >= 7.5 * 1073741824 ? ' · played as Series S (Auto)' : ' · under 8 GB: not tried';
+  t.push(tile(g.d3d12 ? (g.vram >= 7.5 * 1073741824 ? '' : 'warn') : 'bad', 'Graphics', esc(g.name || 'No GPU found'),
+    g.d3d12 ? `${fmtGB(g.vram)} video memory${vramNote}` : esc(g.error || 'No Direct3D 12 device')));
   const wave = g.waveMax ? (g.waveMin === g.waveMax ? `${g.waveMax} lanes` : `${g.waveMin}–${g.waveMax} lanes`) : '—';
   const halves = g.waveMax && g.waveMax < 64;
   t.push(tile(g.waveMax ? 'hl' : 'warn', 'Wave size', wave,
@@ -323,7 +396,55 @@ function syncControls() {
   const ram = S.system && S.system.ramTotal;
   const base = 'Limited is what codec_d/cool_fox runs with on an RTX 5090 with 32 GB of RAM: textures\' levels made on demand, every title buffer copied into the card\'s memory, the air\'s light raised, residency budgets. Standard is the 7900XTX fork\'s, for 64 GB. Auto picks Limited under 48 GB of RAM.';
   $('#memoryText').textContent = ram ? `${base} This PC: ${fmtGB(ram)}, so Auto is ${ram < 48 * 1073741824 ? 'Limited' : 'Standard'}.` : base;
+  // What "Auto" comes to on this PC, on the button itself (the host decides the same way:
+  // Game.cs ConsoleModel, LimitedMemory, OutputSize).
+  const g = S.system && S.system.gpu;
+  if (ram && g) {
+    const small = g.vram > 0 && g.vram < 12 * 1073741824;
+    const limited = get('memory') === 'limited' || (get('memory') !== 'standard' && ram < 48 * 1073741824);
+    const model = get('console') === 'series-x' || get('console') === 'series-s' ? get('console') : (small || limited ? 'series-s' : 'series-x');
+    const auto = (setting, text) => $$(`.seg[data-setting=${setting}] button[data-v=auto]`).forEach(b => { b.textContent = 'Auto · ' + text; });
+    auto('console', small || limited ? 'Series S' : 'Series X');
+    auto('memory', ram < 48 * 1073741824 ? 'Limited' : 'Standard');
+    auto('output', small ? '1080p' : '4K');
+    // The output size is read on Series X only: Series S renders 1280x720 and its own
+    // upscaler shows 1920x1080.
+    const seriesS = model === 'series-s';
+    $$('.seg[data-setting=output]').forEach(s => s.classList.toggle('off', seriesS));
+    let note = $('#outputNote');
+    if (seriesS && !note) {
+      note = document.createElement('span');
+      note.id = 'outputNote'; note.className = 'note';
+      note.textContent = 'Not used on Series S, which renders 1280x720 and upscales to 1920x1080.';
+      $('#outputLabel').insertBefore(note, $('#outputLabel code'));
+    } else if (!seriesS && note) note.remove();
+  }
 }
+// Settings: a long explanation folds to two lines; the bar finds a setting and jumps to a card.
+$$('#page-settings .row .label, #page-compat .row .label').forEach(l => {
+  const s = l.querySelector(':scope > span');
+  if (!s || s.textContent.length < 170) return;
+  s.classList.add('clamp');
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'more'; b.textContent = 'More';
+  b.onclick = () => { b.textContent = l.classList.toggle('open') ? 'Less' : 'More'; };
+  s.after(b);
+});
+const setCards = $$('#page-settings .card');
+$('#setJump').innerHTML = setCards.map((c, i) => `<button type="button" data-i="${i}">${esc($('h3', c).textContent)}</button>`).join('');
+$$('#setJump button').forEach(b => b.onclick = () => setCards[+b.dataset.i].scrollIntoView({ behavior: 'smooth', block: 'start' }));
+$('#setFind').addEventListener('input', e => {
+  const q = e.target.value.trim().toLowerCase();
+  let any = false;
+  setCards.forEach(c => {
+    let shown = 0;
+    $$('.row', c).forEach(r => { const hit = !q || r.textContent.toLowerCase().includes(q); r.hidden = !hit; if (hit) shown++; });
+    c.hidden = !shown;
+    any = any || shown > 0;
+  });
+  $('#setNone').hidden = any;
+  $('#setJump').hidden = !!q;
+});
 $$('.seg[data-setting]').forEach(seg => seg.addEventListener('click', e => {
   const b = e.target.closest('button');
   if (b) set(seg.dataset.setting, b.dataset.v);
@@ -355,8 +476,8 @@ $('#btnClearCache').onclick = async () => {
 
 // ---------------- before the first run ----------------
 const toolBox = kind => $(kind === 'shaders' ? '#toolShaders' : '#toolWarm');
-$$('[data-tool]').forEach(b => b.onclick = async () => {
-  const kind = b.dataset.tool, box = toolBox(kind);
+async function startTool(kind) {
+  const box = toolBox(kind), b = $('[data-tool]', box);
   try {
     await call('tool', { kind });
     box.classList.add('busy');
@@ -364,8 +485,11 @@ $$('[data-tool]').forEach(b => b.onclick = async () => {
     $('[data-cancel-tool]', box).hidden = false;
     $('[data-tool-state]', box).textContent = 'Running…';
     $('[data-tool-last]', box).textContent = '';
-  } catch (e) { toast(e.message, 'bad'); }
-});
+    box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    return true;
+  } catch (e) { toast(e.message, 'bad'); return false; }
+}
+$$('[data-tool]').forEach(b => b.onclick = () => startTool(b.dataset.tool));
 $$('[data-cancel-tool]').forEach(b => b.onclick = () => send('cancelTool'));
 const toolSeen = { shaders: [], warm: [] };
 handlers.toolLine = l => {
@@ -380,15 +504,27 @@ handlers.toolDone = r => {
   $('[data-cancel-tool]', box).hidden = true;
   const seen = (toolSeen[r.kind] || []).join('\n');
   toolSeen[r.kind] = [];
+  const build = S.info.victoryCommit || '';
   // `victory warm --used` knows the pipelines earlier runs wrote down: none before the first run.
-  if (r.kind === 'warm' && /\b0 pipelines known\b/.test(seen)) {
+  const nothing = r.kind === 'warm' && /\b0 pipelines known\b/.test(seen);
+  if (r.code === 0 && build) set(r.kind === 'shaders' ? 'shadersBuild' : 'warmBuild', build);
+  if (nothing) {
     $('[data-tool-state]', box).textContent = 'Nothing to warm yet: play once, then warm.';
     $('[data-tool-last]', box).textContent = '';
-    toast('No pipelines recorded yet. Play once with "Remember pipelines" on, then warm.', 'warn');
+    if (!preparing) toast('No pipelines recorded yet. Play once with "Remember pipelines" on, then warm.', 'warn');
+  } else {
+    $('[data-tool-state]', box).textContent = r.code === 0 ? 'Done.' : `Stopped (code ${r.code}). It goes on from there next time.`;
+    toast(r.kind === 'shaders' ? (r.code === 0 ? 'Shaders prepared.' : 'Shader preparation stopped.') : (r.code === 0 ? 'Pipelines warmed.' : 'Warming stopped.'), r.code === 0 ? 'ok' : 'warn');
+  }
+  // Prepare, then play (the Play button's offer): shaders, then pipelines, then the game.
+  if (!preparing) return;
+  if (r.code !== 0) { preparing = false; return; }
+  if (r.kind === 'shaders') {
+    startTool('warm').then(started => { if (!started) preparing = false; });
     return;
   }
-  $('[data-tool-state]', box).textContent = r.code === 0 ? 'Done.' : `Stopped (code ${r.code}). It goes on from there next time.`;
-  toast(r.kind === 'shaders' ? (r.code === 0 ? 'Shaders prepared.' : 'Shader preparation stopped.') : (r.code === 0 ? 'Pipelines warmed.' : 'Warming stopped.'), r.code === 0 ? 'ok' : 'warn');
+  preparing = false;
+  startGame();
 };
 
 // ---------------- shader scan ----------------
@@ -456,7 +592,7 @@ const SETTING_NAMES = {
   patches: { rtx: 'patches 1+5', all: 'patches all', off: 'no patches' },
   textureCheck: { exact: 'exact textures', guard: 'fast textures' },
   lastResort: { on: 'last resort', off: 'no last resort' },
-  mode: { fast: 'Fast', safe: 'Safe' },
+  mode: { quality: 'Quality', fast: 'Fast', safe: 'Safe' },
 };
 function settingsLine(s) {
   if (!s) return '';
@@ -592,6 +728,13 @@ const COOLFOX = [
   { t: 'XMA audio, movie planes, fence wakes', tag: 'fix', d: 'XMA decoding fixes, movie-plane uploads spread over frames, fences woken with WaitOnAddress instead of polling.' },
   { t: 'Shader fixes', tag: 'fix', d: 'd16 typed integer loads and stores, and the write guard on join edges no lane reaches.' },
 ];
+const FASTER = [
+  { t: 'Small copies have a share of the card of their own', d: 'The game runs a neural network every frame (six shaders of 8-bit dot products, likely its FidelityFX upscaler) over one 21 MB buffer. About 3,200 small copies, charged 64 KiB each, filled the 512 MB of the card kept for copies first, so that buffer stayed in the PC\'s memory and crossed to the card every frame: about 120 ms of the card\'s 270. Copies under 1 MiB now have a quarter of that room to themselves and the big ones keep theirs.' },
+  { t: 'The title\'s large memory blocks are watched for writes', tag: 'fix', d: 'Blocks of 64 KiB and more that the title takes from XMemAllocDefault (its Direct3D buffers, up to 82 MB) came from a heap Windows cannot watch, so four of them were copied whole and compared every frame and submissions waited for them: 127 to 134 ms of a frame. Each now has a write-watched reservation of its own.' },
+  { t: 'Copies of the title\'s views in spare buffers', d: 'A copy of a view of the title\'s memory took a new buffer each time, made under the table\'s lock. Buffers that fall idle are kept and used again: 530 to 332 ms a frame in one run that alternated the two ways.' },
+  { t: 'Fills behind a copy land at its place', tag: 'fix', d: 'A buffer fill that came behind a copy to the card takes the copy\'s upload bytes, in its own list and in the lists ahead: submissions turned down went from 0.44 to 0.03 a frame.' },
+  { t: 'Wave64 shared memory: atomics reserve as waves do', tag: 'fix', d: 'On a 32-lane card an atomic on group-shared memory is a console wave\'s reservation too, and memory written only by atomics needs no barrier. 84 of the game\'s compute programs translate differently; every shader is translated again once (Prepare shaders).' },
+];
 const SMALL = [
   { t: 'Root views copy their cell where shared memory is short', tag: 'fix', d: 'A root view\'s window reached up to 32 MiB past its 4 MiB cell (avatarmanz #329, against a card fault on an RX 7900 XT). Every window is a copy in the PC\'s memory shared with the card, and the world\'s first frame asks for hundreds: under a 12 GiB budget for that memory (PCs with less than about 24 GB of RAM) a window is its cell again, as before.' },
   { t: 'Out of memory is waited out, not the end of the run', tag: 'fix', d: 'A command list, its prelude or a reset that Windows refused memory for ended the run. The idle command lists are let go and the call is tried again for up to 1.6 s, while Windows grows its page file.' },
@@ -599,7 +742,9 @@ const SMALL = [
   { t: 'Scarlett picture fixes (avatarmanz #329)', tag: 'fix', d: 'From RYUKI-7900XT via zocram4cc: early depth, 16-bit depth image bits, a NaN guard on colour exports, strict scalar spills; an aliased view is copied again when its card-written source changes. Every shader is translated again once: Settings, Prepare shaders.' },
   { t: 'Mesh groups of two and three dimensions (Marvisak #3304)', tag: 'fix', d: 'A mesh group\'s index divides by X × Y × Z threads and the output maxima, not X alone: a group of 8 × 8 read another group\'s meshlets. fuzeofficial\'s fix, ported with its test.' },
   { t: 'Launcher: the game\'s path survives a failed read', tag: 'fix', d: 'A start that could not read settings.json (another program held it, or a save was cut short) showed “Add your game”, and closing it wrote the empty settings over the path. It now reads again, falls back to the last copy, merges instead of overwriting, and saves by an atomic replace. Test run pictures come from the game\'s window itself, under other windows too.' },
-  { t: 'Taken back out: avatarmanz #293', d: 'Textures refused for want of memory were asked for again every 500 ms; on an 8 GB card the one budget left for them is the shared memory, the one the runs met.' },
+  { t: 'The game\'s own watchdog does not end the run', tag: 'fix', d: 'The game ends itself on purpose when its main loop has not come round for 30 seconds: on the console that means the GPU hangs. Here it happened with nothing wrong: at the world\'s first frame while pipelines were built beside it, and whenever a frame was recorded. Those ends are stepped over and the game waits on. With it the frame recorder finished its first capture of the world on an RTX 3050 (the game stood still for 220 s).' },
+  { t: 'Warm pipelines saves them where the game loads them', tag: 'fix', d: 'Warm pipelines left what it built to the driver\'s own cache, eight processes at once, and the driver kept only part of that: the run after a new translation built 132 of its 2,857 pipelines itself while it loaded, its first world frame took 30 s and the game ended. The pipelines earlier runs drew with are now built by one process into the pipeline library: the same run\'s first world frame took 5.8 s, with 1 pipeline left to build. Play offers to prepare a new build first.' },
+  { t: 'Taken back out: avatarmanz #293', d:'Textures refused for want of memory were asked for again every 500 ms; on an 8 GB card the one budget left for them is the shared memory, the one the runs met.' },
 ];
 function renderInside() {
   const i = S.info;
@@ -612,6 +757,9 @@ function renderInside() {
   h += `<div class="group"><div class="group-head"><h2>Added here: console wave64 exact on NVIDIA</h2><span>by God489 ·</span><a href="https://github.com/Belobug/VIctory-Belobug-AMD/pull/128">from #68 and #128</a></div>
     <div class="measure"><div class="big">8 → 29 of 29</div><p>programs of the console's 64-lane waves give the console's values, lane by lane, on an RTX 3050 through the whole translation (21 were wrong or refused before), and 22 of the 26 wave64 tests of #68 and #128 pass (10 before). The fork's own 916 tests still pass.</p></div>
     <div class="patches">${OURS.map(p => `<div class="patch"><div class="t">${esc(p.t)}${p.tag === 'fix' ? '<span class="tag fix">bug fix</span>' : ''}</div><p>${esc(p.d)}</p></div>`).join('')}</div></div>`;
+  h += `<div class="group"><div class="group-head"><h2>Added here: three times the frame rate on an 8 GB card</h2><span>by God489 ·</span><a href="https://github.com/God489/VIctory-Launcher">this repository</a></div>
+    <div class="measure"><div class="big">290 → 100 ms</div><p>a frame in the opening scene on an RTX 3050 (8 GB) with 16 GB of RAM, played as Series S with the launcher's own settings: 286 to 295 ms before (about 3.4 fps), a median of 100 to 104 ms after (about 10 fps). The first two changes below did most of it, and each has a test that fails without it.</p></div>
+    <div class="patches">${FASTER.map(p => `<div class="patch"><div class="t">${esc(p.t)}${p.tag === 'fix' ? '<span class="tag fix">bug fix</span>' : ''}</div><p>${esc(p.d)}</p></div>`).join('')}</div></div>`;
   h += `<div class="group"><div class="group-head"><h2>Added here: 8 GB cards with 16 GB of RAM</h2><span>by God489 ·</span><a href="https://github.com/God489/VIctory-Launcher">this repository</a></div>
     <div class="measure"><div class="big">5 of 6 → 0 of 3</div><p>runs of the prologue that ended by themselves within three minutes on an RTX 3050 (8 GB) with 16 GB of RAM, before and after these fixes. There the PC's memory shared with the card has a budget of 7.4 GB, and copies of the title's memory filled it at the world's first frame; with these fixes it peaked at 6.4 to 7.0 GB, and frames cost the same: 88 to 130 ms per thousand draws, 118 before.</p></div>
     <div class="patches">${SMALL.map(p => `<div class="patch"><div class="t">${esc(p.t)}${p.tag === 'fix' ? '<span class="tag fix">bug fix</span>' : ''}</div><p>${esc(p.d)}</p></div>`).join('')}</div></div>`;
@@ -673,8 +821,15 @@ handlers.log = batch => {
 };
 $('#logFilter').addEventListener('input', redrawLog);
 $('#logErrors').addEventListener('change', redrawLog);
-$('#btnCopyLog').onclick = () => send('copy', { text: logs.filter(visible).map(l => l.t).join('\r\n') }).then(() => toast('Log copied.', 'ok'));
-$('#btnSaveLog').onclick = () => send('saveLog', { text: logs.map(l => l.t).join('\r\n') }).then(ok => ok && toast('Log saved.', 'ok'));
+// (`send` shows a failure and resolves all the same: these said "copied" after one)
+$('#btnCopyLog').onclick = async () => {
+  try { await call('copy', { text: logs.filter(visible).map(l => l.t).join('\r\n') }); toast('Log copied.', 'ok'); }
+  catch (e) { toast(e.message, 'bad'); }
+};
+$('#btnSaveLog').onclick = async () => {
+  try { if (await call('saveLog', { text: logs.map(l => l.t).join('\r\n') })) toast('Log saved.', 'ok'); }
+  catch (e) { toast(e.message, 'bad'); }
+};
 $('#btnClearLog').onclick = () => { logs = []; redrawLog(); };
 
 // ---------------- start ----------------
@@ -703,6 +858,12 @@ var Mock = {
     }
     if (cmd === 'play') { setTimeout(() => handlers.state({ running: true, started: Date.now(), caption: ' | VIctory 4.6 fps 217.4 ms/frame 9120 draws/frame' }), 400); return ok({ running: true, started: Date.now() }); }
     if (cmd === 'stop') { setTimeout(() => handlers.exited({ code: 0, seconds: 75 }), 300); return ok(true); }
+    if (cmd === 'tool') {
+      const kind = args.kind;
+      setTimeout(() => handlers.toolLine({ kind, t: kind === 'warm' ? '2857 pipelines known, 0 made before (4157), 0 bad; 2857 to make, 8 processes' : '25000 shaders in the cache, 247 s' }), 300);
+      setTimeout(() => handlers.toolDone({ kind, code: 0 }), 1500);
+      return ok(true);
+    }
     return ok(null);
   },
 };

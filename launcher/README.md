@@ -24,7 +24,8 @@ with 64 GB of RAM, less elsewhere.
   Stop ends VIctory and every process it started (a job object, so a relaunch is covered too).
 - **Before the first run.** Prepare shaders (`victory shaders <game>`: every shader
   translated into the cache) and Warm pipelines (`victory warm --used`: the pipelines
-  earlier runs drew with, built ahead for the driver's cache).
+  earlier runs drew with, built ahead and saved in the pipeline library, where a run
+  loads them from). Play offers both when this build has not prepared the game yet.
 - **Verify.** Runs `victory run <exe>` without starting the title: the build VIctory
   recognises, the console model, the title DLLs and the imports VIctory still lacks.
 - **This PC.** AVX2, the GPU VIctory will use (DXGI's high-performance adapter) with its

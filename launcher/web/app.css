@@ -63,15 +63,22 @@ nav button em { margin-left: auto; font-style: normal; font-size: 11px; min-widt
 
 /* ---------- main ---------- */
 main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.titlebar { height: 46px; flex: none; display: flex; align-items: center; justify-content: space-between; padding-left: 34px; }
+.titlebar { height: 46px; flex: none; display: flex; align-items: center; justify-content: space-between; padding-left: max(34px, calc((100% - 1240px) / 2)); }
 .crumb { font-size: 12.5px; color: var(--faint); letter-spacing: .3px; }
 .wc { display: flex; height: 100%; }
 .wc button { width: 48px; height: 100%; display: grid; place-items: center; color: var(--muted); transition: background .12s, color .12s; }
 .wc button svg { width: 12px; height: 12px; stroke: currentColor; stroke-width: 1.2; fill: none; }
 .wc button:hover { background: rgba(255,255,255,.06); color: #fff; }
 .wc button.close:hover { background: #e81123; }
+.wc .res { display: none; }
+body.maxed .wc .res { display: inline; }
+body.maxed .wc .max { display: none; }
 
-.page { display: none; flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 4px 34px 34px; animation: in .22s ease; }
+/* A page's content keeps a readable width in a wide or maximized window and stays in
+   the middle; the page itself ends 4px short of the window's edge, which is the grip
+   that resizes the window (.edges), so that the scrollbar is not under it. */
+.page { display: none; flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 4px max(34px, calc((100% - 1240px) / 2)) 34px; margin-right: 4px; animation: in .22s ease; }
+body.maxed .page { margin-right: 0; }
 .page.active { display: block; }
 @keyframes in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .page-head { margin: 6px 0 20px; }
@@ -206,6 +213,11 @@ code.inline { font-size: 11.5px; }
 .notice { display: flex; align-items: flex-start; gap: 14px; margin-top: 14px; padding: 14px 16px; border-radius: var(--radius); background: rgba(255,181,71,.07); border: 1px solid rgba(255,181,71,.22); color: #e9dcc4; }
 .notice svg { color: var(--warn); flex: none; margin-top: 1px; }
 .notice .x { margin-left: auto; font-size: 18px; line-height: 1; color: var(--muted); padding: 0 4px; }
+.notice .x:hover { color: #fff; }
+.notice.bad { background: rgba(255,92,122,.07); border-color: rgba(255,92,122,.28); color: #f1d5db; }
+.notice.bad svg { color: var(--bad); }
+.notice span { user-select: text; }
+.notice-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 
 .verify { margin-top: 14px; }
 .verify .card { margin: 0; }
@@ -309,7 +321,7 @@ body.dragging .drop-overlay { display: grid; }
 .dialog p { margin: 0 0 18px; color: #c1c7d8; }
 .m-actions { display: flex; justify-content: flex-end; gap: 10px; }
 .toasts { position: fixed; right: 22px; bottom: 22px; z-index: 70; display: flex; flex-direction: column; gap: 10px; align-items: flex-end; }
-.toast { max-width: 420px; padding: 12px 16px; border-radius: 12px; background: #1b1f2b; border: 1px solid var(--line-2); box-shadow: 0 14px 40px rgba(0,0,0,.45); font-size: 13px; animation: in .2s; display: flex; gap: 10px; align-items: flex-start; }
+.toast { max-width: 420px; padding: 12px 16px; border-radius: 12px; background: #1b1f2b; border: 1px solid var(--line-2); box-shadow: 0 14px 40px rgba(0,0,0,.45); font-size: 13px; animation: in .2s; display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
 .toast::before { content: ""; width: 8px; height: 8px; border-radius: 50%; margin-top: 6px; background: var(--accent-2); flex: none; }
 .toast.ok::before { background: var(--ok); }
 .toast.bad::before { background: var(--bad); }
@@ -326,3 +338,40 @@ body.dragging .drop-overlay { display: grid; }
 .tool .act { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
 .tool .last { font: 11.5px var(--mono); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 16px; }
 .tool.busy { border-color: rgba(25,211,255,.35); }
+
+/* ---------- settings: find, jump, long explanations ---------- */
+.set-bar { position: sticky; top: -4px; z-index: 5; display: flex; align-items: center; gap: 14px; margin: 0 -6px 10px; padding: 10px 6px 12px; background: linear-gradient(var(--bg) 82%, rgba(10, 11, 16, 0)); }
+.find { position: relative; display: flex; align-items: center; flex: none; }
+.find svg { position: absolute; left: 11px; width: 16px; height: 16px; color: var(--faint); pointer-events: none; }
+.find .text { width: 230px; height: 34px; padding-left: 34px; font: 13px var(--font); }
+.jump { display: flex; gap: 6px; flex-wrap: wrap; }
+.jump button { height: 30px; padding: 0 12px; border-radius: 15px; font-size: 12.5px; font-weight: 600; color: var(--muted); background: rgba(255,255,255,.04); border: 1px solid var(--line); transition: background .15s, color .15s; }
+.jump button:hover { color: #fff; background: rgba(255,255,255,.09); }
+#page-settings .card { scroll-margin-top: 64px; }
+/* An explanation longer than two lines shows two and a "More" under it. */
+.label span.clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.label.open span.clamp { display: block; }
+.more { align-self: flex-start; padding: 0; margin-top: 2px; font-size: 12px; font-weight: 600; color: #9db4ff; }
+.more:hover { text-decoration: underline; }
+.row > .seg, .row > .switch, .row > .range, .row > .folder, .row > .btn { flex: none; }
+/* A choice that does nothing with the other choices made (the output size on Series S). */
+.seg.off { opacity: .4; pointer-events: none; }
+.note { color: var(--warn); font-size: 12.3px; }
+
+/* ---------- the window's own edges: grips that resize it ---------- */
+.edges i { position: fixed; z-index: 90; }
+.edges [data-edge=n] { top: 0; left: 10px; right: 150px; height: 4px; cursor: ns-resize; }
+.edges [data-edge=s] { bottom: 0; left: 10px; right: 10px; height: 4px; cursor: ns-resize; }
+.edges [data-edge=w] { left: 0; top: 10px; bottom: 10px; width: 4px; cursor: ew-resize; }
+.edges [data-edge=e] { right: 0; top: 46px; bottom: 10px; width: 4px; cursor: ew-resize; }
+.edges [data-edge=nw] { left: 0; top: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+.edges [data-edge=ne] { right: 0; top: 0; width: 4px; height: 4px; cursor: nesw-resize; }
+.edges [data-edge=sw] { left: 0; bottom: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+.edges [data-edge=se] { right: 0; bottom: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+body.maxed .edges { display: none; }
+
+/* ---------- keyboard: a ring where the focus is ---------- */
+:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+nav button:focus-visible, .seg button:focus-visible, .wc button:focus-visible { outline-offset: -2px; }
+.text:focus-visible, input[type=range]:focus-visible { outline: none; }
+input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px rgba(25,211,255,.55); }

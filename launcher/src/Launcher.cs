@@ -20,7 +20,7 @@ namespace VictoryLauncher
 {
     static class Program
     {
-        public const string Version = "1.4.0";
+        public const string Version = "1.5.0";
         public static string Home;      // %LOCALAPPDATA%\VIctory Launcher
         public static string Runtime;   // the unpacked payload of this build
 
@@ -167,12 +167,101 @@ namespace VictoryLauncher
             }
         }
 
-        async void OnLoad(object sender, EventArgs e)
+        // ---------- the window ----------
+
+        string WindowFile { get { return Path.Combine(Program.Home, "window.json"); } }
+
+        static int Clamp(int v, int low, int high) { return v < low ? low : v > high ? high : v; }
+
+        /// The window's size: the one it was closed with, or one that suits the screen (three
+        /// fifths of its width, between 1200 and 1500 at 96 dpi; a fixed 1200 x 760 was small on a
+        /// 2560 x 1440 screen and could not be changed), never more than the screen's working
+        /// area, which a 150 % scale on 1920 x 1080 made it; maximized when it was closed so.
+        void PlaceWindow()
         {
             float scale = DeviceDpi / 96f;
-            Size = new Size((int)(1200 * scale), (int)(760 * scale));
+            var area = Screen.FromHandle(Handle).WorkingArea;
+            int w = Clamp((int)(area.Width * 0.6f), (int)(1200 * scale), (int)(1500 * scale));
+            int h = Clamp((int)(area.Height * 0.7f), (int)(760 * scale), (int)(960 * scale));
+            bool maximized = false;
+            try
+            {
+                var saved = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(WindowFile));
+                int sw = Convert.ToInt32(saved["w"]), sh = Convert.ToInt32(saved["h"]);
+                if (sw >= 600 && sh >= 400) { w = (int)(sw * scale); h = (int)(sh * scale); }
+                maximized = saved.ContainsKey("max") && Convert.ToBoolean(saved["max"]);
+            }
+            catch { }
+            MinimumSize = new Size(Math.Min((int)(1000 * scale), area.Width), Math.Min((int)(660 * scale), area.Height));
+            Size = new Size(Math.Min(w, area.Width), Math.Min(h, area.Height));
             CenterToScreen();
+            if (maximized) ToggleMaximize();
+        }
+
+        void SaveWindow()
+        {
+            try
+            {
+                float scale = DeviceDpi / 96f;
+                var size = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size;
+                if (size.Width < 100 || size.Height < 100) return;
+                File.WriteAllText(WindowFile, json.Serialize(new Dictionary<string, object> {
+                    { "w", (int)(size.Width / scale) }, { "h", (int)(size.Height / scale) },
+                    { "max", WindowState == FormWindowState.Maximized },
+                }));
+            }
+            catch { }
+        }
+
+        /// Maximized, the window covers its screen's working area: without a frame Windows would
+        /// give it the whole screen, over the taskbar.
+        void ToggleMaximize()
+        {
+            if (WindowState == FormWindowState.Maximized)
+            {
+                WindowState = FormWindowState.Normal;
+                return;
+            }
+            var screen = Screen.FromHandle(Handle);
+            var area = screen.WorkingArea;
+            MaximizedBounds = new Rectangle(area.X - screen.Bounds.X, area.Y - screen.Bounds.Y, area.Width, area.Height);
+            WindowState = FormWindowState.Maximized;
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (!IsHandleCreated) return;
+            Native.Corners(Handle, WindowState != FormWindowState.Maximized);
+            SendWindow();
+        }
+
+        void SendWindow()
+        {
+            Event("window", new Dictionary<string, object> { { "maximized", WindowState == FormWindowState.Maximized } });
+        }
+
+        /// The window's edge the page names, as the hit-test code Windows resizes by.
+        static int EdgeCode(string edge)
+        {
+            switch (edge)
+            {
+                case "w": return 10;
+                case "e": return 11;
+                case "n": return 12;
+                case "nw": return 13;
+                case "ne": return 14;
+                case "s": return 15;
+                case "sw": return 16;
+                case "se": return 17;
+            }
+            return 0;
+        }
+
+        async void OnLoad(object sender, EventArgs e)
+        {
             Native.StyleWindow(Handle);
+            PlaceWindow();
             try
             {
                 // VLAUNCHER_DEBUG_PORT=<n> exposes the page to DevTools (testing only).
@@ -233,6 +322,7 @@ namespace VictoryLauncher
         void OnClosing(object sender, FormClosingEventArgs e)
         {
             SaveSettings();
+            SaveWindow();
             if (scan != null) { try { KillTree(scan); } catch { } }
             if (tool != null) { try { KillTree(tool); } catch { } }
         }
@@ -269,6 +359,7 @@ namespace VictoryLauncher
                         if (disk != null) { settings = disk; settingsBase = null; }
                     }
                     StartSystemProbe();
+                    BeginInvoke(new Action(SendWindow));
                     return new Dictionary<string, object> {
                         { "settings", settings },
                         { "info", Info() },
@@ -389,7 +480,21 @@ namespace VictoryLauncher
                 case "close":
                     Close();
                     return true;
+                case "maximize":
+                    ToggleMaximize();
+                    return true;
+                case "resize":
+                    {
+                        int edge = EdgeCode(Str(m, "edge"));
+                        if (edge != 0 && WindowState == FormWindowState.Normal)
+                        {
+                            Native.ReleaseCapture();
+                            Native.SendMessage(Handle, 0xA1, (IntPtr)edge, IntPtr.Zero); // WM_NCLBUTTONDOWN at that edge
+                        }
+                        return true;
+                    }
                 case "drag":
+                    if (WindowState == FormWindowState.Maximized) return true;
                     Native.ReleaseCapture();
                     Native.SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); // WM_NCLBUTTONDOWN, HTCAPTION
                     return true;

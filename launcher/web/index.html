@@ -32,6 +32,7 @@
       <div class="crumb" id="crumb">Play</div>
       <div class="wc">
         <button id="btnMin" title="Minimize"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+        <button id="btnMax" title="Maximize"><svg viewBox="0 0 12 12"><rect class="max" x="2.5" y="2.5" width="7" height="7" rx="1"/><path class="res" d="M4.5 4.5v-2h5v5h-2M2.5 4.5h5v5h-5z"/></svg></button>
         <button id="btnClose" class="close" title="Close"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
       </div>
     </header>
@@ -90,6 +91,19 @@
         </div>
       </div>
 
+      <div class="notice bad" id="lastRun" hidden>
+        <svg><use href="#i-alert"/></svg>
+        <div>
+          <b id="lastRunHead"></b> <span id="lastRunText"></span>
+          <div class="notice-actions">
+            <button class="btn ghost sm" id="lastRunLogs">Show the log</button>
+            <button class="btn ghost sm" id="lastRunCrash" data-open="crashes" hidden>crashes.log</button>
+            <button class="btn ghost sm" data-open="logs">Session logs</button>
+          </div>
+        </div>
+        <button class="x" id="lastRunX" title="Hide">×</button>
+      </div>
+
       <div class="notice" id="firstRun" hidden>
         <svg><use href="#i-clock"/></svg>
         <div><b>The first start takes a while.</b> VIctory translates every shader and builds about 2,500 pipelines before the world shows; the loading screen can stay frozen, with sound, for minutes. Later starts use the cache.</div>
@@ -130,13 +144,13 @@
       <div class="tools">
         <div class="tool" id="toolShaders">
           <div class="h"><b>Prepare shaders</b><span class="tag">a few minutes</span></div>
-          <p>Translates every shader of your game into the cache now, so that no run has to. Once per new build of the launcher.</p>
+          <p>Translates every shader of your game into the cache now, so that no run has to. Once per new build of the launcher: Play offers it, with Warm pipelines, when this build has not prepared your game yet.</p>
           <div class="act"><button class="btn primary sm" data-tool="shaders">Prepare</button><button class="btn ghost sm" data-cancel-tool hidden>Stop</button><span class="muted" data-tool-state></span></div>
           <div class="last" data-tool-last></div>
         </div>
         <div class="tool" id="toolWarm">
           <div class="h"><b>Warm pipelines</b><span class="tag">after a run</span></div>
-          <p>Builds the pipelines earlier runs drew with, so the driver has them before the game asks: fewer stalls after a new driver or build. Can be stopped and goes on later.</p>
+          <p>Builds the pipelines earlier runs drew with and saves them in the pipeline library, where the game loads them from: it does not have to build them while it loads after a new driver or build. Can be stopped and goes on later.</p>
           <div class="act"><button class="btn primary sm" data-tool="warm">Warm</button><button class="btn ghost sm" data-cancel-tool hidden>Stop</button><span class="muted" data-tool-state></span></div>
           <div class="last" data-tool-last></div>
         </div>
@@ -155,6 +169,11 @@
         <h1>Settings</h1>
         <p>Each option sets what VIctory reads at start. The variable it sets is shown beside it.</p>
       </div>
+      <div class="set-bar">
+        <label class="find"><svg><use href="#i-search"/></svg><input class="text" type="search" id="setFind" placeholder="Find a setting" spellcheck="false"></label>
+        <div class="jump" id="setJump"></div>
+      </div>
+      <p class="muted" id="setNone" hidden>No setting matches.</p>
 
       <div class="card">
         <h3>Console</h3>
@@ -163,7 +182,7 @@
           <div class="seg" data-setting="console"><button data-v="auto">Auto</button><button data-v="series-x">Series X</button><button data-v="series-s">Series S</button></div>
         </div>
         <div class="row">
-          <div class="label"><b>Output size</b><span id="outputText">The size the game renders for (Series X; it renders at 2/3 of it and upscales). Auto is 1920x1080 on a card under 12 GB of video memory, where 4K asks for more than it has (the 7900XTX fork measured about 16 ms less card time a frame at 1080p), and the game's own 4K otherwise.</span><code>VICTORY_OUTPUT</code></div>
+          <div class="label" id="outputLabel"><b>Output size</b><span id="outputText">The size the game renders for (Series X; it renders at 2/3 of it and upscales). Auto is 1920x1080 on a card under 12 GB of video memory, where 4K asks for more than it has (the 7900XTX fork measured about 16 ms less card time a frame at 1080p), and the game's own 4K otherwise.</span><code>VICTORY_OUTPUT</code></div>
           <div class="seg" data-setting="output"><button data-v="auto">Auto</button><button data-v="1664x936">936p</button><button data-v="1920x1080">1080p</button><button data-v="2560x1440">1440p</button><button data-v="native">4K</button></div>
         </div>
         <div class="row">
@@ -380,6 +399,7 @@
   </main>
 </div>
 
+<div class="edges" id="edges"><i data-edge="n"></i><i data-edge="s"></i><i data-edge="w"></i><i data-edge="e"></i><i data-edge="nw"></i><i data-edge="ne"></i><i data-edge="sw"></i><i data-edge="se"></i></div>
 <div class="drop-overlay" id="dropOverlay"><div><svg><use href="#i-folder"/></svg><b>Drop to use this game folder</b></div></div>
 <div class="modal" id="modal" hidden><div class="dialog"><h3 id="mTitle"></h3><p id="mText"></p><div class="m-actions"><button class="btn ghost" id="mNo">Cancel</button><button class="btn primary" id="mYes">OK</button></div></div></div>
 <div class="toasts" id="toasts"></div>
@@ -405,6 +425,8 @@
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5c0-1.1.9-2 2-2h4l2 2h7c1.1 0 2 .9 2 2v7.5c0 1.1-.9 2-2 2h-13c-1.1 0-2-.9-2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 3v5.5c0 4.4-3.1 8.2-7.5 9.5-4.4-1.3-7.5-5.1-7.5-9.5V6z"/><path d="M8.8 12.2l2.3 2.3 4.3-4.6"/></g></symbol>
   <symbol id="i-swap" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3.5-3.5M20 16H7l3.5 3.5"/></g></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l9 15.5H3z"/><path d="M12 10v4.5M12 17.2v.1"/></g></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g></symbol>
 </svg>
 <script src="app.js"></script>

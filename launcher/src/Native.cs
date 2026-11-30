@@ -303,6 +303,17 @@ namespace VictoryLauncher
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
+        /// Windows 11: the window's corners round, or square while it is maximized.
+        public static void Corners(IntPtr hwnd, bool round)
+        {
+            try
+            {
+                int corner = round ? 2 : 1;                         // DWMWCP_ROUND, DWMWCP_DONOTROUND
+                DwmSetWindowAttribute(hwnd, 33, ref corner, 4);     // DWMWA_WINDOW_CORNER_PREFERENCE
+            }
+            catch { }
+        }
+
         /// Windows 11: rounded corners and a dark frame; ignored elsewhere.
         public static void StyleWindow(IntPtr hwnd)
         {
