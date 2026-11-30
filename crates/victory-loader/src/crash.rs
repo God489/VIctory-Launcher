@@ -480,6 +480,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // The title's watchdog ending the run on purpose: the title waits on.
+    // SAFETY: as above.
+    if unsafe { crate::title_watchdog::passed(info) } {
+        return -1;
+    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
