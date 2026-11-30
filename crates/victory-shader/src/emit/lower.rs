@@ -5339,7 +5339,7 @@ impl<'a> Lower<'a> {
         // first, and left the rest of that run to no thread (a group of 80 counted 24 lanes
         // of 40 in its first console wave).
         let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
-        let partial = (group % 32 != 0).then(|| {
+        let partial = (!group.is_multiple_of(32)).then(|| {
             let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
             let yes = self.s.m.bool(true);
             let ballot = self

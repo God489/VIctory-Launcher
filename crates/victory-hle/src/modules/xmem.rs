@@ -2188,7 +2188,7 @@ mod own_block_tests {
         assert_eq!(info.State, MEM_FREE, "given back whole");
         // A small block is the heap's, as before, aligned as asked.
         let small = XMemAllocDefault(100, 0x0800_0000);
-        assert!(!small.is_null() && small as usize % 256 == 0);
+        assert!(!small.is_null() && (small as usize).is_multiple_of(256));
         XMemFreeDefault(small, 0x0800_0000);
     }
 }
